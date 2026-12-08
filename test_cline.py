@@ -326,6 +326,84 @@ w.pending_send = True
 w._note_activity(WebviewState(retry=bare))
 check("API failure releases pending acknowledgement to recovery", not w.pending_send)
 
+# Full simulated context rollover, not just individual helper functions.
+from unittest.mock import patch
+from cline_auto_continue import apply_current_errors
+d, _ = composer_tree()
+err = node("error", "GroupControl", d)
+node("Retry", "ButtonControl", err)
+node("Daily quota exceeded", "TextControl", err)
+st = apply_current_errors(d, refine_state(read_state(d), "previous normal response"))
+check("current quota overrides old assistant tail", st.limit_phrase is not None)
+d, _ = composer_tree()
+err = node("error", "GroupControl", d)
+node("Retry", "ButtonControl", err)
+node("401 Unauthorized", "TextControl", err)
+check("authentication error detected", apply_current_errors(d, read_state(d)).auth_error)
+d, _ = composer_tree()
+node("Edit user message", "ButtonControl", d)
+check("existing user-only chat rejected as fresh", not fresh_session_candidate(d, read_state(d), ""))
+
+class RolloverUI:
+    def __init__(self, old, new, navigate=True):
+        self.old, self.new, self.navigate = old, new, navigate
+        self.clicked = []
+        self.sent = []
+
+    def snapshot(self):
+        return self.new if self.clicked and self.navigate else self.old
+
+    def webview_root(self, root):
+        return root
+
+    def click(self, control):
+        self.clicked.append(control.name)
+
+    def _value(self, control):
+        return ""
+
+    def send(self, control, message):
+        self.sent.append(message)
+
+def rollover_fixture():
+    old, _ = composer_tree()
+    node("Copy assistant message", "ButtonControl", old, rect=(0, 100, 10, 110))
+    node("New session", "ButtonControl", old)
+    err = node("error", "GroupControl", old)
+    node("Retry", "ButtonControl", err)
+    node("context_length_exceeded", "TextControl", err)
+    new = node("Cline", "DocumentControl")
+    node("Type a task...", "EditControl", new, rect=(10, 500, 600, 540))
+    return old, new
+
+with tempfile.TemporaryDirectory() as tmp:
+    cp = os.path.join(tmp, "safe-progress.txt")
+    with open(cp, "w", encoding="utf-8") as f:
+        f.write("synthetic progress checkpoint")
+    for navigation in (True, False):
+        old, new = rollover_fixture()
+        w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False,
+                          "goal": "synthetic goal", "handover_checkpoint_path": cp,
+                          "new_session_wait_s": 5})
+        w.ui = RolloverUI(old, new, navigation)
+        w.state = w.MONITORING
+        ticks = iter(range(1000))
+        with patch("cline_auto_continue.time.monotonic", side_effect=lambda: next(ticks)), \
+             patch.object(w._stop_event, "wait", return_value=False):
+            w._handover(read_state(old))
+        if navigation:
+            check("hard overflow rolls over exactly once", w.ui.clicked == ["New session"] and len(w.ui.sent) == 1)
+            check("goal and checkpoint carried forward", bool(w.ui.sent) and "synthetic goal" in w.ui.sent[0] and "synthetic progress checkpoint" in w.ui.sent[0])
+            check("new chat consumes campaign budget", w.goal_sends == 1 and w.handover_count == 1 and w.pending_send)
+        else:
+            check("failed navigation never sends into old chat", len(w.ui.sent) == 0 and w.state == w.IDLE)
+
+    old, new = rollover_fixture()
+    w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False, "handover_checkpoint_path": ""})
+    w.ui = RolloverUI(old, new)
+    w._handover(read_state(old))
+    check("hard overflow without checkpoint preserves old chat", not w.ui.clicked and not w.ui.sent)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} test(s) FAILED")

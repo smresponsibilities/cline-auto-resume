@@ -377,7 +377,7 @@ LIMIT_PHRASES = re.compile(
     r"(rate limit(?:ing)? (?:is )?(?:active|reached)|usage limit (?:reached|exceeded)|"
     r"(?:reached|hit|exceeded) (?:your |the )?(?:usage|daily|free|weekly) limit|"
     r"credit balance is too low|insufficient (?:credits|balance)|"
-    r"(?:daily cost quota|quota) (?:exceeded|exhausted)|429\s*[:\-]?\s*too many requests)", re.I)
+    r"(?:daily cost quota|daily quota|quota) (?:exceeded|exhausted)|daily_quota_exceeded|429\s*[:\-]?\s*too many requests)", re.I)
 
 # Context-full signals. Cline shows no context meter through UIA, so the
 # trigger is the wording the app and the API produce when the window is full.
@@ -500,6 +500,7 @@ class WebviewState:
     limit_phrase: str = None
     limit_reset: object = None
     context_phrase: str = None
+    auth_error: bool = False
     goal_done: bool = False
     handover_ready: bool = False
     texts: list = field(default_factory=list)
@@ -749,16 +750,15 @@ class ClineUI:
         """The document that looks like the Cline webview: it has an Approve/
         Retry/Resume button or the composer. Falls back to the largest document."""
         documents = [n for n in root.walk() if n.type == "DocumentControl" and n.visible]
+        matches = []
         for doc in documents:
-            state = read_state(doc)
-            if state.prompt is not None or state.approve is not None \
-                    or state.retry is not None or state.resume is not None:
-                return doc
-        for doc in documents:
-            if any("cline" in t.casefold() for t in state_texts(doc)):
-                return doc
-        return max(documents, key=lambda d: (d.rect[3] - d.rect[1]) * (d.rect[2] - d.rect[0])) \
-            if documents else None
+            recognized = any(n.type in ("EditControl", "ComboBoxControl") and n.visible and
+                             (PROMPT_PLACEHOLDERS.match(n.name.strip()) or
+                              "submit to queue another message" in n.name.casefold() or
+                              "enter your question or type" in n.name.casefold()) for n in doc.walk())
+            if recognized or doc.name.strip().casefold() == "cline":
+                matches.append(doc)
+        return matches[0] if len(matches) == 1 else None
 
 
     def click(self, node):
@@ -850,20 +850,40 @@ def assistant_anchors(doc):
             n.name.strip().casefold().startswith("copy assistant message")]
 
 
-def current_context_error(doc, state):
-    """Only look at a current Retry container or explicit accessible alert."""
+def current_error_texts(doc, state):
+    """Read accessible alerts and the current retry container, not the whole chat."""
     sources = [n.name for n in doc.walk() if n.visible and
                (n.type == "AlertControl" or n.role.casefold() == "alert")]
     if state.retry is not None and state.retry.parent is not None and state.retry.parent is not doc:
         sources.extend(state_texts(state.retry.parent))
-    return next((m.group(0) for text in sources if (m := CONTEXT_PHRASES.search(text))), None)
+    return sources
+
+
+def current_context_error(doc, state):
+    return next((m.group(0) for text in current_error_texts(doc, state)
+                 if (m := CONTEXT_PHRASES.search(text))), None)
+
+
+AUTH_ERROR = re.compile(r"(?:\b401\b.{0,25}unauthorized|\b403\b.{0,25}forbidden|invalid (?:api )?key|authentication failed|invalid_api_key)", re.I)
+
+
+def apply_current_errors(doc, state):
+    sources = current_error_texts(doc, state)
+    state.context_phrase = current_context_error(doc, state) or state.context_phrase
+    phrase, reset = detect_limit_notice(sources)
+    if phrase:
+        state.limit_phrase, state.limit_reset = phrase, reset
+    state.auth_error = any(AUTH_ERROR.search(text) for text in sources)
+    return state
 
 
 def fresh_session_candidate(doc, state, draft):
     """Conservative UI evidence: no prior turns, no pending action, empty composer."""
     return bool(doc is not None and state.prompt is not None and draft == "" and
-                not assistant_anchors(doc) and not (state.busy or state.approve or
-                    state.retry or state.resume or state.limit_phrase or state.context_phrase))
+                not assistant_anchors(doc) and not any(n.type == "ButtonControl" and
+                    n.name.strip().casefold().startswith(("copy user message", "edit user message"))
+                    for n in doc.walk()) and not (state.busy or state.approve or
+                    state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error))
 
 
 def read_checkpoint(path):
@@ -1103,9 +1123,13 @@ class MonitorWorker(threading.Thread):
         state = read_state(doc, self.cfg.get("goal_done_marker"))
         tail = last_assistant_text(doc, state.prompt) if state.prompt is not None else ""
         state = refine_state(state, tail, self.cfg.get("goal_done_marker"))
-        state.context_phrase = current_context_error(doc, state) or state.context_phrase
+        state = apply_current_errors(doc, state)
         action, target = decide_action(state, self.cfg)
         self._note_activity(state, tail)
+        if state.auth_error and not state.busy:
+            self.log("Authentication/permission error; fix provider credentials or access manually.", "warn")
+            self._stop_watching()
+            return
         if self.pending_send:
             if self.pending_since is not None and time.monotonic() - self.pending_since >= self.cfg.get("send_ack_timeout_s", 120):
                 self.log("Continuation acknowledgement timed out; inspect the chat before restarting.", "warn")
@@ -1115,7 +1139,7 @@ class MonitorWorker(threading.Thread):
             action=action, busy=state.busy, limit=state.limit_phrase,
             reset=str(state.limit_reset) if state.limit_reset else None,
             context=state.context_phrase))
-        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done and self.goal_acknowledged and not state.busy,
+        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done and self.goal_acknowledged and not (state.busy or state.retry or state.resume or state.approve or state.limit_phrase or state.context_phrase or state.auth_error),
                                  self.goal_sends, self.cfg.get("goal_max_sends", 30))
         if decision == "stop_done":
             self.log("Goal marker observed; stopping watcher. Verify acceptance evidence independently.")
@@ -1286,8 +1310,8 @@ class MonitorWorker(threading.Thread):
             st = read_state(doc)
             old_tail = last_assistant_text(doc, st.prompt)
             st = refine_state(st, old_tail)
-            st.context_phrase = current_context_error(doc, st) or st.context_phrase
-            if st.busy or st.approve or st.limit_phrase or not st.context_phrase:
+            st = apply_current_errors(doc, st)
+            if st.busy or st.approve or st.limit_phrase or st.auth_error or not st.context_phrase:
                 raise RuntimeError("Context recovery state changed")
             handover = read_checkpoint(self.cfg.get("handover_checkpoint_path", ""))
             if not handover:
@@ -1307,8 +1331,8 @@ class MonitorWorker(threading.Thread):
                         continue
                     st = read_state(doc)
                     tail = last_assistant_text(doc, st.prompt)
-                    st = refine_state(st, tail)
-                    if st.retry or st.resume or st.limit_phrase or st.approve:
+                    st = apply_current_errors(doc, refine_state(st, tail))
+                    if st.retry or st.resume or st.limit_phrase or st.approve or st.auth_error:
                         break
                     if tail and tail != old_tail and st.handover_ready and not st.busy:
                         handover = tail
@@ -1320,7 +1344,8 @@ class MonitorWorker(threading.Thread):
             if doc is None or not assistant_anchors(doc):
                 raise RuntimeError("Cannot establish the old conversation identity")
             st = read_state(doc)
-            if st.busy or st.approve or cancelled():
+            st = apply_current_errors(doc, st)
+            if st.busy or st.approve or st.limit_phrase or st.auth_error or cancelled():
                 raise RuntimeError("Conversation no longer safe to leave")
             new_btn = unique_named(doc.walk(), "New session", ("ButtonControl",))
             if new_btn is None:
@@ -1337,7 +1362,7 @@ class MonitorWorker(threading.Thread):
                 if candidate is None:
                     consecutive = 0
                     continue
-                st = read_state(candidate)
+                st = apply_current_errors(candidate, read_state(candidate))
                 if fresh_session_candidate(candidate, st, self.ui._value(st.prompt) if st.prompt else None):
                     consecutive += 1
                     if consecutive >= 2:
@@ -1374,7 +1399,7 @@ class MonitorWorker(threading.Thread):
         """Anything pending (button, notice, busy turn) resets the idle clock."""
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
-        if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or (tail and tail != self.pending_tail)):
+        if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error or (tail and tail != self.pending_tail)):
             self.pending_send = False
             self.pending_since = None
             self.goal_acknowledged = bool(tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase))
