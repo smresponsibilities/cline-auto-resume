@@ -106,6 +106,9 @@ for _dll, _name, _restype, _args in (
     (kernel32, "CreateMutexW", ctypes.wintypes.HANDLE, [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]),
     (kernel32, "OpenMutexW", ctypes.wintypes.HANDLE, [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]),
     (kernel32, "CloseHandle", ctypes.wintypes.BOOL, [ctypes.wintypes.HANDLE]),
+    (kernel32, "OpenProcess", ctypes.wintypes.HANDLE, [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]),
+    (kernel32, "QueryFullProcessImageNameW", ctypes.wintypes.BOOL, [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.wintypes.LPWSTR, ctypes.POINTER(ctypes.wintypes.DWORD)]),
+    (user32, "GetClassNameW", ctypes.c_int, [ctypes.wintypes.HWND, ctypes.wintypes.LPWSTR, ctypes.c_int]),
     (kernel32, "ReleaseMutex", ctypes.wintypes.BOOL, [ctypes.wintypes.HANDLE]),
     (kernel32, "GlobalAlloc", ctypes.c_void_p, [ctypes.wintypes.UINT, ctypes.c_size_t]),
     (kernel32, "GlobalLock", ctypes.c_void_p, [ctypes.c_void_p]),
@@ -231,6 +234,24 @@ def wake_accessibility(win):
         pass
 
 
+def host_window_label(exe, cls, title, rect):
+    """Exclude known desktop helper windows; label real hosts honestly."""
+    width, height = rect[2] - rect[0], rect[3] - rect[1]
+    if width < 160 or height < 120:
+        return None
+    if exe == "cline-app.exe":
+        if cls.casefold() in {"bot.cline.app-sic", "tao thread event target"}:
+            return None
+        if cls.casefold() != "tauri window" and not title.strip():
+            return None
+        return "Cline Desktop" + (" — " + title.strip() if title.strip() else "")
+    if exe in ("code.exe", "code - insiders.exe"):
+        if not title.strip():
+            return None
+        return "VS Code — " + title.strip()
+    return None
+
+
 def enum_vscode_windows():
     """[(hwnd, title, (l, t, r, b))] of visible windows that can host a Cline
     webview: VS Code (the extension) and the Cline desktop app itself."""
@@ -242,14 +263,18 @@ def enum_vscode_windows():
             return True
         pid = ctypes.wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if process_exe_name(pid.value) not in HOST_EXES:
+        exe = process_exe_name(pid.value)
+        if exe not in HOST_EXES:
             return True
         length = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(buf, length + 1)
         rect = ctypes.wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        found.append((hwnd, buf.value, (rect.left, rect.top, rect.right, rect.bottom)))
+        bounds = (rect.left, rect.top, rect.right, rect.bottom)
+        label = host_window_label(exe, window_class_name(hwnd), buf.value, bounds)
+        if label:
+            found.append((hwnd, label, bounds))
         return True
 
     user32.EnumWindows(visit, 0)
@@ -1427,7 +1452,8 @@ class App(tk.Tk):
         self.cfg = cfg
         self.title("Cline Auto-Resume")
         self.configure(bg=DARK_BG)
-        self.geometry("520x740")
+        self.geometry("560x780")
+        self.minsize(490, 650)
         self.worker = MonitorWorker(queue.Queue(), cfg)
         self.windows = []
         self._build()
@@ -1458,6 +1484,9 @@ class App(tk.Tk):
         self.resource_label = tk.Label(self, textvariable=self.resource_var, bg=DARK_BG, fg=DARK_FG,
                                        wraplength=470, justify="left")
         self.resource_label.pack(fill="x", **pad)
+        self.resource_details_var = tk.StringVar(value="")
+        tk.Label(self, textvariable=self.resource_details_var, bg=DARK_BG, fg=DARK_FG,
+                 wraplength=510, justify="left").pack(fill="x", **pad)
         self.clock_var = tk.StringVar(value="")
         tk.Label(self, textvariable=self.clock_var, bg=DARK_BG, fg=DARK_FG,
                  font=("Segoe UI", 22, "bold")).pack(pady=6)
@@ -1465,7 +1494,7 @@ class App(tk.Tk):
         buttons = tk.Frame(self, bg=DARK_BG)
         buttons.pack(**pad)
         tk.Button(buttons, text="Start", width=10, bg="#235543", fg="white",
-                  command=lambda: self.worker.command("start")).pack(side="left", padx=4)
+                  command=self._start_selected).pack(side="left", padx=4)
         tk.Button(buttons, text="Stop", width=10, bg="#5a2323", fg="white",
                   command=lambda: self.worker.command("stop")).pack(side="left", padx=4)
         tk.Button(buttons, text="Resume now…", width=14, bg="#2b2d31", fg=DARK_FG,
@@ -1474,6 +1503,8 @@ class App(tk.Tk):
         options = tk.LabelFrame(self, text="Options", bg=DARK_BG, fg=DARK_FG)
         options.pack(fill="x", **pad)
         self.option_vars = {}
+        self.option_buttons = {}
+        self.option_labels = {}
         for key, label in (
                 ("auto_resume", 'Click "Resume Task" automatically'),
                 ("auto_approve", 'Click "Approve" on permission prompts'),
@@ -1483,9 +1514,13 @@ class App(tk.Tk):
                 ("dry_run", "Dry run — report actions, click and type nothing")):
             var = tk.BooleanVar(value=bool(self.cfg.get(key)))
             self.option_vars[key] = var
-            tk.Checkbutton(options, text=label, variable=var, bg=DARK_BG, fg=DARK_FG,
-                           activebackground=DARK_BG, activeforeground=DARK_FG,
-                           command=self._save_options).pack(anchor="w")
+            self.option_labels[key] = label
+            # Explicit ON/OFF text works even when a theme hides check marks.
+            btn = ttk.Checkbutton(options, variable=var, onvalue=True, offvalue=False,
+                                  command=self._save_options)
+            self.option_buttons[key] = btn
+            btn.pack(fill="x", anchor="w", padx=4, pady=1)
+        self._sync_option_labels()
 
 
         tk.Label(self, text="Goal (sent with the first message; empty = no goal):",
@@ -1538,7 +1573,23 @@ class App(tk.Tk):
         self.worker.command("config", payload)
         save_config(self.cfg)
 
+    def _sync_option_labels(self):
+        for key, button in self.option_buttons.items():
+            button.configure(text=("ON  | " if self.option_vars[key].get() else "OFF | ") + self.option_labels[key])
+
+    def _start_selected(self):
+        index = self.window_box.current()
+        if not 0 <= index < len(self.windows):
+            self.status_var.set("Select a real Cline host and refresh if needed.")
+            return
+        if self.worker.state != self.worker.IDLE:
+            return
+        self._save_options()
+        self.worker.command("select_window", self.windows[index][0])
+        self.worker.command("start")
+
     def _save_options(self):
+        self._sync_option_labels()
         payload = {key: var.get() for key, var in self.option_vars.items()}
         payload["goal"] = self.goal_var.get().strip()
         payload["message"] = self.message_box.get("1.0", "end").strip() or \
@@ -1561,28 +1612,30 @@ class App(tk.Tk):
                         self.log_box.delete(0)
                     self.log_box.see("end")
                 elif kind == "windows":
+                    old_index = self.window_box.current()
+                    selected = self.windows[old_index][0] if 0 <= old_index < len(self.windows) else None
                     self.windows = data
-                    names = ["hwnd %s — %s" % (h, (t or "VS Code")[:40]) for h, t in data]
+                    names = ["%s [hwnd %s]" % (t[:55], h) for h, t in data]
                     self.window_box["values"] = names
-                    if names and not self.window_box.get():
+                    match = next((i for i, (h, _) in enumerate(data) if h == selected), None)
+                    if match is not None:
+                        self.window_box.current(match)
+                    elif len(names) == 1:
                         self.window_box.current(0)
+                    else:
+                        self.window_box.set("")
                 elif kind == "status":
                     self._show_status(data)
                 elif kind == "resources":
                     text, low = data
                     self.resource_var.set(text)
                     self.resource_label.configure(fg="#ffb86c" if low else DARK_FG)
+                elif kind == "resource_details":
+                    self.resource_details_var.set(data)
                 elif kind == "resource_warning":
                     self.worker.log(data, "warn")
         except queue.Empty:
             pass
-        # the selected combobox row drives which window the worker watches
-        if self.window_box.get() and self.worker.state == self.worker.IDLE:
-            index = self.window_box.current()
-            if 0 <= index < len(self.windows):
-                hwnd = self.windows[index][0]
-                if hwnd != self.worker.hwnd:
-                    self.worker.command("select_window", hwnd)
         self.after(200, self._poll)
 
     def _show_status(self, info):

@@ -11,12 +11,27 @@ $chrome = @(Get-Process -Name chrome -ErrorAction SilentlyContinue)
 $ws = 0L
 $windows = 0
 foreach ($p in $chrome) {
-    $p.Refresh()
-    if ($p.HasExited) { continue }
-    $ws += [long]$p.WorkingSet64
-    if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $windows++ }
+    try {
+        $p.Refresh()
+        if ($p.HasExited) { continue }
+        $ws += [long]$p.WorkingSet64
+        if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $windows++ }
+    } catch { continue }
 }
+$groups = @{}
+foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+    try {
+        $name = [string]$p.ProcessName
+        $private = [long]$p.PrivateMemorySize64
+        if (-not $groups.ContainsKey($name)) { $groups[$name] = 0L }
+        $groups[$name] += $private
+    } catch { continue }
+}
+$top = @($groups.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5 | ForEach-Object {
+    [pscustomobject]@{ name = [string]$_.Key; private_bytes = [long]$_.Value }
+})
 [pscustomobject]@{
+    top_private = $top
     chrome_processes = [int]$chrome.Count
     chrome_window_processes = [int]$windows
     chrome_working_set_bytes = [long]$ws
@@ -32,6 +47,7 @@ class ResourceSample:
     chrome_working_set_bytes: int
     free_ram_kib: int
     total_ram_kib: int
+    top_private: tuple = ()
 
     @property
     def free_mib(self):
@@ -44,12 +60,20 @@ class ResourceSample:
 
 def parse_sample(raw):
     data = json.loads(raw)
-    fields = ResourceSample.__dataclass_fields__
-    if not isinstance(data, dict) or set(data) != set(fields):
+    fields = set(ResourceSample.__dataclass_fields__) - {"top_private"}
+    if not isinstance(data, dict) or not fields.issubset(data) or set(data) - fields - {"top_private"}:
         raise ValueError("Malformed resource sample")
     if any(type(data[k]) is not int or data[k] < 0 for k in fields):
         raise ValueError("Invalid resource counter")
-    sample = ResourceSample(**data)
+    top = data.get("top_private", [])
+    if not isinstance(top, list) or len(top) > 5:
+        raise ValueError("Invalid process groups")
+    for group in top:
+        if (not isinstance(group, dict) or set(group) != {"name", "private_bytes"} or
+                not isinstance(group["name"], str) or not group["name"].strip() or
+                type(group["private_bytes"]) is not int or group["private_bytes"] < 0):
+            raise ValueError("Invalid process group")
+    sample = ResourceSample(**{k: data[k] for k in fields}, top_private=tuple((g["name"], g["private_bytes"]) for g in top))
     if (not sample.total_ram_kib or sample.free_ram_kib > sample.total_ram_kib
             or sample.chrome_window_processes > sample.chrome_processes
             or (not sample.chrome_processes and sample.chrome_working_set_bytes)):
@@ -113,6 +137,15 @@ class ResourceMonitor(threading.Thread):
         if self.stop_event.is_set():
             return
         self.emit("resources", (text, low))
+        if sample is None:
+            details = "Memory breakdown unavailable"
+        else:
+            percent = 100 * (sample.total_ram_kib - sample.free_ram_kib) / sample.total_ram_kib
+            groups = " · ".join(f"{name[:24]} {size // (1024*1024)} MiB" for name, size in sample.top_private)
+            details = f"RAM used estimate: {percent:.0f}% | Total: {sample.total_ram_kib//1024} MiB"
+            if groups:
+                details += "\nTop private committed memory (not physical RAM): " + groups
+        self.emit("resource_details", details)
         if low and not self.last_warning:
             self.emit("resource_warning", "Sustained low RAM. Inspect JobScraper-owned browser trees; never kill all Chrome.")
         self.last_warning = low

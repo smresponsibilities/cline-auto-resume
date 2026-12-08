@@ -14,6 +14,24 @@ class ResourceTests(unittest.TestCase):
         s = parse_sample(payload())
         self.assertEqual((s.chrome_processes, s.chrome_window_processes, s.chrome_mib), (24,3,2048))
 
+    def test_private_groups_and_details(self):
+        data = json.loads(payload())
+        data["top_private"] = [{"name":"node","private_bytes":1024**3}]
+        sample = parse_sample(json.dumps(data))
+        self.assertEqual(sample.top_private, (("node",1024**3),))
+        events = []
+        monitor = ResourceMonitor(lambda k,v: events.append((k,v)), sampler=lambda: sample)
+        monitor.poll_once()
+        detail = next(v for k,v in events if k=="resource_details")
+        self.assertIn("node 1024 MiB", detail)
+        self.assertIn("not physical RAM", detail)
+
+    def test_invalid_private_group(self):
+        data = json.loads(payload())
+        data["top_private"] = [{"name":"node","private_bytes":-1}]
+        with self.assertRaises(ValueError):
+            parse_sample(json.dumps(data))
+
     def test_no_chrome(self):
         self.assertEqual(parse_sample(payload(0,0)).chrome_processes, 0)
 

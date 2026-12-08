@@ -404,6 +404,14 @@ with tempfile.TemporaryDirectory() as tmp:
     w._handover(read_state(old))
     check("hard overflow without checkpoint preserves old chat", not w.ui.clicked and not w.ui.sent)
 
+from cline_auto_continue import host_window_label
+bounds = (0,0,1000,700)
+check("desktop real host labeled", host_window_label("cline-app.exe", "Tauri Window", "", bounds) == "Cline Desktop")
+check("Tao helper excluded", host_window_label("cline-app.exe", "Tao Thread Event Target", "", bounds) is None)
+check("Cline helper excluded", host_window_label("cline-app.exe", "bot.cline.app-sic", "", bounds) is None)
+check("tiny window excluded", host_window_label("cline-app.exe", "Tauri Window", "", (0,0,10,10)) is None)
+check("VS Code correctly labeled", host_window_label("code.exe", "Chrome_WidgetWin_1", "project", bounds) == "VS Code — project")
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} test(s) FAILED")

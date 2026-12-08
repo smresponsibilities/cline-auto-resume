@@ -18,3 +18,4 @@ jobs:
 
       - run: python -m unittest -v test_resource_monitor
       - run: python resource_monitor.py
+      - run: python test_gui_controls.py
