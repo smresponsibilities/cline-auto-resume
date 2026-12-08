@@ -157,7 +157,7 @@ check("goal decision: stop at cap",
       goal_decision("x", False, 30, 30) == "stop_cap")
 check("goal decision: continue",
       goal_decision("x", False, 4, 30) == "continue")
-check("goal decision: no goal = continue", goal_decision("", False, 99, 2) == "continue")
+check("send cap applies without goal", goal_decision("", False, 99, 2) == "stop_cap")
 
 check("refine scopes signals to the last assistant message",
       refine_state(read_state(doc14), "all quiet, nothing pending").limit_phrase is None)
@@ -291,6 +291,40 @@ w.pending_send = True
 w.pending_tail = "same response"
 w._note_activity(WebviewState(), "same response")
 check("unchanged transcript cannot acknowledge send", w.pending_send)
+
+# Context rollover regressions
+from cline_auto_continue import fresh_session_candidate, current_context_error, read_checkpoint
+import tempfile
+check("hard provider context code", CONTEXT_PHRASES.search("context_length_exceeded") is not None)
+check("output token limit is not context overflow", CONTEXT_PHRASES.search("maximum output token limit") is None)
+check("no context from missing assistant tail", refine_state(WebviewState(context_phrase="old error"), "").context_phrase is None)
+d, composer = composer_tree()
+check("fresh empty composer accepted", fresh_session_candidate(d, read_state(d), ""))
+check("unreadable composer rejected", not fresh_session_candidate(d, read_state(d), None))
+check("draft rejected", not fresh_session_candidate(d, read_state(d), "draft"))
+node("Copy assistant message", "ButtonControl", d)
+check("old chat rejected", not fresh_session_candidate(d, read_state(d), ""))
+d, _ = composer_tree()
+err = node("current error", "GroupControl", d)
+node("Retry", "ButtonControl", err)
+node("context_length_exceeded", "TextControl", err)
+check("current retry context overflow", current_context_error(d, read_state(d)) is not None)
+d, _ = composer_tree()
+node("context_length_exceeded", "TextControl", d)
+check("old prose not current error", current_context_error(d, read_state(d)) is None)
+with tempfile.TemporaryDirectory() as tmp:
+    cp = os.path.join(tmp, "checkpoint.txt")
+    check("missing checkpoint rejected", read_checkpoint(cp) == "")
+    with open(cp, "w", encoding="utf-8") as f:
+        f.write("synthetic checkpoint")
+    check("explicit checkpoint loaded", read_checkpoint(cp) == "synthetic checkpoint")
+    with open(cp, "w", encoding="utf-8") as f:
+        f.write("a" * 24001)
+    check("oversized checkpoint rejected", read_checkpoint(cp) == "")
+w = MonitorWorker(queue.Queue(), cfg)
+w.pending_send = True
+w._note_activity(WebviewState(retry=bare))
+check("API failure releases pending acknowledgement to recovery", not w.pending_send)
 
 print()
 if FAILURES:

@@ -74,7 +74,10 @@ DEFAULT_CONFIG = {
     "goal": "",                   # keep the chat working toward this; empty = off
     "goal_done_marker": "GOAL REACHED",  # the agent ends its final message with this
     "goal_max_sends": 30,         # safety cap on continue messages per chat
-    "auto_handover": False,       # start a fresh chat when the context fills up
+    "auto_handover": False,
+    "handover_checkpoint_path": "",  # operator-approved sanitized progress file
+    "max_handovers": 4,
+    "new_session_wait_s": 20,       # start a fresh chat when the context fills up
     "handover_request_text": ("This chat is running out of context window. Write a "
                               "compact HANDOVER for a fresh session: the goal, what "
                               "is done, what is next, files and gotchas. End your "
@@ -379,9 +382,12 @@ LIMIT_PHRASES = re.compile(
 # Context-full signals. Cline shows no context meter through UIA, so the
 # trigger is the wording the app and the API produce when the window is full.
 CONTEXT_PHRASES = re.compile(
-    r"(context (?:window|length)[^\n]{0,30}(?:full|exhaust|exceed|limit)|"
-    r"prompt is too long|too many tokens|token limit|"
-    r"context low|beyond the context|exceeds the maximum context)", re.I)
+    r"(?:context (?:window|length|limit)[^\n]{0,40}(?:full|exhaust|exceed|overflow)|"
+    r"(?:exceed(?:s|ed)?|beyond)[^\n]{0,35}(?:context window|maximum context)|"
+    r"prompt (?:is )?too long|context_length_exceeded|"
+    r"(?:input|prompt) tokens?[^\n]{0,50}(?:exceed|too many)|"
+    r"(?:request|conversation)[^\n]{0,25}exceeds[^\n]{0,30}context|"
+    r"context low)", re.I)
 HANDOVER_READY = "handover ready"
 
 
@@ -573,6 +579,9 @@ def refine_state(state, tail, goal_marker=None):
     hours earlier, so whole-transcript matching is unusable."""
     if not tail:
         state.goal_done = state.handover_ready = False
+        # A historical transcript alone cannot justify opening a new chat.
+        # Current error evidence is supplied separately by the live scanner.
+        state.context_phrase = None
         return state
     phrase, reset = detect_limit_notice([tail])
     state.limit_phrase, state.limit_reset = phrase, reset
@@ -814,6 +823,7 @@ class ClineUI:
         if self._value(prompt) != text.strip():
             raise RuntimeError("Composer holds a different draft; not pressing Enter")
         if (self.worker._stop_event.is_set() or not self.worker.cmds.empty() or
+                (self.worker.run_deadline is not None and time.monotonic() >= self.worker.run_deadline) or
                 user32.GetForegroundWindow() != self.worker.hwnd or not prompt.control.HasKeyboardFocus):
             raise RuntimeError("Composer focus or ownership changed; draft left unsent")
         self.worker.guard.mark_own_input()
@@ -835,11 +845,46 @@ def state_texts(node):
             if n.type in ("TextControl", "DocumentControl") and n.name.strip()]
 
 
+def assistant_anchors(doc):
+    return [n for n in doc.walk() if n.type == "ButtonControl" and
+            n.name.strip().casefold().startswith("copy assistant message")]
+
+
+def current_context_error(doc, state):
+    """Only look at a current Retry container or explicit accessible alert."""
+    sources = [n.name for n in doc.walk() if n.visible and
+               (n.type == "AlertControl" or n.role.casefold() == "alert")]
+    if state.retry is not None and state.retry.parent is not None and state.retry.parent is not doc:
+        sources.extend(state_texts(state.retry.parent))
+    return next((m.group(0) for text in sources if (m := CONTEXT_PHRASES.search(text))), None)
+
+
+def fresh_session_candidate(doc, state, draft):
+    """Conservative UI evidence: no prior turns, no pending action, empty composer."""
+    return bool(doc is not None and state.prompt is not None and draft == "" and
+                not assistant_anchors(doc) and not (state.busy or state.approve or
+                    state.retry or state.resume or state.limit_phrase or state.context_phrase))
+
+
+def read_checkpoint(path):
+    """Explicit operator-selected UTF-8 text; never search for private data."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(24001)
+        if len(data) > 24000:
+            return ""
+        text = data.decode("utf-8-sig").strip()
+        return text if text and "\x00" not in text else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
 def last_assistant_text(doc, prompt):
     """The newest assistant message's text: transcript controls between the last
     'Copy assistant message' button and the composer."""
-    copies = [n for n in doc.walk() if n.type == "ButtonControl"
-              and n.name.strip().casefold().startswith("copy assistant message")]
+    copies = assistant_anchors(doc)
     if not copies:
         return ""
     anchor = max(copies, key=lambda n: n.rect[1])
@@ -851,7 +896,7 @@ def last_assistant_text(doc, prompt):
     for part in parts:
         if not deduped or deduped[-1] != part:
             deduped.append(part)
-    return "\n".join(deduped)[:4000]
+    return "\n".join(deduped)[-12000:]
 
 
 
@@ -885,6 +930,7 @@ class MonitorWorker(threading.Thread):
         self.goal_sent = False
         self.handover_active = False
         self.handover_attempts = 0
+        self.handover_count = 0
         self.run_deadline = None
         self.pending_send = False
         self.pending_tail = ""
@@ -986,6 +1032,7 @@ class MonitorWorker(threading.Thread):
         self.goal_sent = False
         self.handover_active = False
         self.handover_attempts = 0
+        self.handover_count = 0
         self.retry_count = 0
         self.retry_wait_until = 0
         self.pending_send = False
@@ -1056,6 +1103,7 @@ class MonitorWorker(threading.Thread):
         state = read_state(doc, self.cfg.get("goal_done_marker"))
         tail = last_assistant_text(doc, state.prompt) if state.prompt is not None else ""
         state = refine_state(state, tail, self.cfg.get("goal_done_marker"))
+        state.context_phrase = current_context_error(doc, state) or state.context_phrase
         action, target = decide_action(state, self.cfg)
         self._note_activity(state, tail)
         if self.pending_send:
@@ -1080,9 +1128,12 @@ class MonitorWorker(threading.Thread):
             return
         if state.busy:
             return
-        if (state.context_phrase and not state.limit_phrase and not state.approve and not state.retry and not state.resume and self.cfg.get("auto_handover")
-                and not self.handover_active and self.handover_attempts >= 0):
-            self._handover(state)
+        if state.context_phrase and not state.limit_phrase and not state.approve:
+            if self.cfg.get("auto_handover") and not self.handover_active:
+                self._handover(state)
+            else:
+                self.log("Context exhausted; enable tested handover or recover manually.", "warn")
+                self._stop_watching()
             return
         if action == "resume":
             self.log('Clicking "Resume Task".')
@@ -1192,6 +1243,7 @@ class MonitorWorker(threading.Thread):
                               self.cfg.get("goal_done_marker", "GOAL REACHED"), message))
             if not self.cfg.get("dry_run"):
                 self.pending_tail = last_assistant_text(doc, state.prompt)
+                self.goal_acknowledged = False
                 self.pending_since = time.monotonic()
                 self.pending_send = True
             self.ui.send(state.prompt, message)
@@ -1212,93 +1264,121 @@ class MonitorWorker(threading.Thread):
         return False
 
     def _handover(self, state):
-        """Context is full: get a handover from the agent, start a fresh chat,
-        and continue the work there."""
+        """Bounded rollover. Hard overflow uses a pre-existing safe checkpoint."""
         if self.cfg.get("dry_run"):
-            self.log("DRY-RUN: would request a handover; no chat navigation")
-            self.handover_attempts = -1000
+            self.log("DRY-RUN: would consider context handover; no chat navigation")
+            self._stop_watching()
             return
-        self.handover_attempts += 1
+        if (self.handover_count >= self.cfg.get("max_handovers", 4) or
+                self.goal_sends >= self.cfg.get("goal_max_sends", 30)):
+            self.log("Handover or total send cap reached.", "warn")
+            self._stop_watching()
+            return
         self.handover_active = True
-        self.log("Context full (%r) — asking the agent for a handover."
-                 % state.context_phrase[:60])
+        self.handover_attempts += 1
+        def cancelled():
+            return (self._stop_event.is_set() or not self.cmds.empty() or
+                    (self.run_deadline is not None and time.monotonic() >= self.run_deadline))
         try:
             doc = self.ui.webview_root(self.ui.snapshot())
-            prompt = read_state(doc).prompt
-            if prompt is None:
-                raise RuntimeError("composer not found")
-            self.ui.send(prompt, self.cfg.get("handover_request_text", ""))
+            if doc is None or cancelled():
+                raise RuntimeError("Handover target unavailable")
+            st = read_state(doc)
+            old_tail = last_assistant_text(doc, st.prompt)
+            st = refine_state(st, old_tail)
+            st.context_phrase = current_context_error(doc, st) or st.context_phrase
+            if st.busy or st.approve or st.limit_phrase or not st.context_phrase:
+                raise RuntimeError("Context recovery state changed")
+            handover = read_checkpoint(self.cfg.get("handover_checkpoint_path", ""))
+            if not handover:
+                # A hard-rejected prompt cannot reliably generate another prompt.
+                if st.retry or st.resume or not st.prompt:
+                    raise RuntimeError("Hard overflow: configure a sanitized checkpoint before rollover")
+                if self.goal_sends + 2 > self.cfg.get("goal_max_sends", 30):
+                    raise RuntimeError("Insufficient send budget for summary and rollover")
+                self.goal_sends += 1
+                self.ui.send(st.prompt, self.cfg.get("handover_request_text", ""))
+                deadline = time.monotonic() + self.cfg.get("handover_max_wait_s", 300)
+                while time.monotonic() < deadline and not cancelled():
+                    if self._stop_event.wait(1) or cancelled():
+                        break
+                    doc = self.ui.webview_root(self.ui.snapshot())
+                    if doc is None:
+                        continue
+                    st = read_state(doc)
+                    tail = last_assistant_text(doc, st.prompt)
+                    st = refine_state(st, tail)
+                    if st.retry or st.resume or st.limit_phrase or st.approve:
+                        break
+                    if tail and tail != old_tail and st.handover_ready and not st.busy:
+                        handover = tail
+                        break
+            if cancelled() or not handover:
+                raise RuntimeError("No fresh handover available; old chat retained")
+            # Re-read immediately before navigation; require evidence of old turns.
+            doc = self.ui.webview_root(self.ui.snapshot())
+            if doc is None or not assistant_anchors(doc):
+                raise RuntimeError("Cannot establish the old conversation identity")
+            st = read_state(doc)
+            if st.busy or st.approve or cancelled():
+                raise RuntimeError("Conversation no longer safe to leave")
+            new_btn = unique_named(doc.walk(), "New session", ("ButtonControl",))
+            if new_btn is None:
+                raise RuntimeError("Unique New session button not found")
+            self.ui.click(new_btn)
+            self.handover_count += 1
+            deadline = time.monotonic() + self.cfg.get("new_session_wait_s", 20)
+            fresh = None
+            consecutive = 0
+            while time.monotonic() < deadline and not cancelled():
+                if self._stop_event.wait(0.5) or cancelled():
+                    break
+                candidate = self.ui.webview_root(self.ui.snapshot())
+                if candidate is None:
+                    consecutive = 0
+                    continue
+                st = read_state(candidate)
+                if fresh_session_candidate(candidate, st, self.ui._value(st.prompt) if st.prompt else None):
+                    consecutive += 1
+                    if consecutive >= 2:
+                        fresh = st
+                        break
+                else:
+                    consecutive = 0
+            if fresh is None or cancelled():
+                raise RuntimeError("Fresh empty chat not confirmed; nothing sent")
+            message = self.cfg.get("handover_continue_text", "") + "\n\n" + handover
+            if self.cfg.get("goal"):
+                message += ("\n\nWork toward this goal: %s\nWhen independently verified, "
+                            "end your message with exactly: %s" %
+                            (self.cfg["goal"], self.cfg.get("goal_done_marker", "GOAL REACHED")))
+            message += "\n\n" + self.cfg.get("message", "")
+            self.pending_tail = ""
+            self.pending_since = time.monotonic()
+            self.pending_send = True
+            self.goal_acknowledged = False
+            self.goal_sends += 1
+            self.ui.send(fresh.prompt, message)
+            self.goal_sent = True
+            self.idle_since = None
+            self.reset_at = self.limit_seen_at = None
+            self.log("Handover sent after two fresh-chat checks; awaiting acknowledgement.")
         except Exception as exc:
-            self.log(f"Handover request failed: {exc}", "warn")
+            # No transcript contents in logs. No blind retry after uncertain navigation.
+            self.log("Handover stopped: %s" % type(exc).__name__, "warn")
+            self._stop_watching()
+        finally:
             self.handover_active = False
-            return
-        deadline = time.monotonic() + self.cfg.get("handover_max_wait_s", 300)
-        doc, handover = None, ""
-        while time.monotonic() < min(deadline, self.run_deadline or deadline):
-            if self._stop_event.wait(1) or not self.cmds.empty():
-                self.handover_active = False
-                return
-            try:
-                doc = self.ui.webview_root(self.ui.snapshot())
-                st = read_state(doc, self.cfg.get("goal_done_marker"))
-                st = refine_state(st, last_assistant_text(doc, st.prompt),
-                                  self.cfg.get("goal_done_marker"))
-            except Exception:
-                continue
-            if st.handover_ready and not st.busy:
-                handover = last_assistant_text(doc, st.prompt)
-                break
-        if not handover:
-            self.log("No HANDOVER READY within the wait; will retry on a later scan.", "warn")
-            self.handover_active = False
-            if self.handover_attempts >= 2:
-                self.log("Giving up on auto handover after 2 attempts.", "warn")
-                self.handover_attempts = -1000       # disable until restarted
-            return
-        new_btn = next((n for n in doc.walk() if n.type == "ButtonControl"
-                        and n.name.strip().casefold() == "new session"), None)
-        if new_btn is None:
-            self.log('"New session" button not found; handover text goes to the log.', "warn")
-            self.log("HANDOVER TEXT:\n%s" % handover[:1500])
-            self.handover_active = False
-            return
-        self.ui.click(new_btn)
-        time.sleep(3)
-        st = read_state(self.ui.webview_root(self.ui.snapshot()),
-                        self.cfg.get("goal_done_marker"))
-        if st.prompt is None:
-            self.log("New chat did not open; handover text goes to the log.", "warn")
-            self.log("HANDOVER TEXT:\n%s" % handover[:1500])
-            self.handover_active = False
-            return
-        message = self.cfg.get("handover_continue_text", "") + "\n\n" + handover
-        if self.cfg.get("goal"):
-            message += ("\n\nWork toward this goal: %s\nWhen the goal is fully reached, "
-                        "end your message with exactly: %s"
-                        % (self.cfg["goal"],
-                           self.cfg.get("goal_done_marker", "GOAL REACHED")))
-        self.ui.send(st.prompt, message)
-        self.log("Handover sent into the fresh chat; watching it now.")
-        self.goal_acknowledged = False
-        self.pending_tail = ""
-        self.pending_since = time.monotonic()
-        self.pending_send = True
-        self.goal_sends += 1
-        self.goal_sent = True
-        self.handover_active = False
-        self.handover_attempts = 0
-        self.idle_since = None
-        self.reset_at = self.limit_seen_at = None
 
     def _note_activity(self, state, tail=""):
         """Anything pending (button, notice, busy turn) resets the idle clock."""
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
-        if self.pending_send and (state.busy or (tail and tail != self.pending_tail)):
+        if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or (tail and tail != self.pending_tail)):
             self.pending_send = False
             self.pending_since = None
-            self.goal_acknowledged = bool(tail and tail != self.pending_tail)
-        elif self.goal_sent and tail and tail != self.pending_tail:
+            self.goal_acknowledged = bool(tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase))
+        elif self.goal_sent and tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase):
             self.goal_acknowledged = True
         if not state.retry and not state.limit_phrase:
             self.retry_count = 0
@@ -1409,7 +1489,12 @@ class App(tk.Tk):
         enable = len(models) > 1 and messagebox.askyesno("Experimental fallback",
                     "Enable only after you have verified these exact labels in a disposable chat. Enable now?", parent=self)
         free = messagebox.askyesno("FreeInference", "Is this session using FreeInference? Only then enable midnight UTC quota recovery.", parent=self)
-        payload = {"max_run_minutes": minutes, "model_fallback_labels": models,
+        checkpoint = simpledialog.askstring("Sanitized checkpoint", "Optional path to an operator-approved progress text file for hard context rollover:",
+                                            initialvalue=self.cfg["handover_checkpoint_path"], parent=self)
+        if checkpoint is None:
+            return
+        payload = {"handover_checkpoint_path": checkpoint.strip(),
+                   "max_run_minutes": minutes, "model_fallback_labels": models,
                    "auto_model_switch": enable, "freeinference_daily_reset": free}
         self.cfg.update(payload)
         self.worker.command("config", payload)
