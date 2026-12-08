@@ -136,3 +136,7 @@ the current Cline desktop app.
   unlikely.
 - Like the original, this drives the real mouse and keyboard for clicks and
   typing — leave the machine alone while it works, and it returns the favour.
+
+## Hardened nightly workflow
+
+Dry run is now the default. Select the actual Cline host. The watcher has a total run budget (360 minutes by default), bounded retries and exact final-line goal markers. Busy state and quota notices take priority. The total send cap survives handovers. Unreadable or nonempty drafts are not overwritten. See [model fallback](docs/MODEL-FALLBACK.md) and [JobScraper handhold prompt](docs/JOBSCRAPER-HANDHOLD.md). Experimental model switching needs an actual desktop canary. No independent receipt or goal verification is implied.

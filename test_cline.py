@@ -141,7 +141,7 @@ from cline_auto_continue import (CONTEXT_PHRASES, goal_decision,           # noq
 
 doc13, _ = composer_tree()
 node("GOAL REACHED — applied 667 of 667 confirmed", "TextControl", doc13)
-check("goal marker detected in transcript", read_state(doc13, "GOAL REACHED").goal_done)
+check("embedded marker is not completion", not read_state(doc13, "GOAL REACHED").goal_done)
 check("no goal marker without one", not read_state(doc13).goal_done)
 
 doc14, _ = composer_tree()
@@ -187,8 +187,8 @@ check("resume observed when auto_resume off",
       decide_action(state, {**cfg, "auto_resume": False})[0] == "observe")
 
 state = read_state(doc3)
-check("retry clicked when auto_retry on", decide_action(state, cfg)[0] == "retry")
-check("retry beats limit notice", decide_action(state, cfg)[0] == "retry")
+check("limit takes priority over retry", decide_action(state, cfg)[0] == "wait_limit")
+check("disabled retry still respects limit", decide_action(state, {**cfg, "auto_retry": False})[0] == "wait_limit")
 
 doc6, box6 = composer_tree()
 state6 = read_state(doc6)
@@ -203,7 +203,7 @@ check("busy turn never interrupted",
 
 state8 = read_state(doc4)
 state8.limit_phrase, state8.limit_reset = "Usage limit reached", NOW
-check("resume beats limit", decide_action(state8, cfg)[0] == "resume")
+check("limit beats resume", decide_action(state8, cfg)[0] == "wait_limit")
 
 doc9, _ = composer_tree()
 node("Usage limit reached. Resets at 2:40 PM", "TextControl", doc9)
@@ -248,6 +248,38 @@ try:
     check("real click without a control raises", False)
 except Exception:
     check("real click without a control raises", True)
+
+# Safety regressions
+from cline_auto_continue import exact_marker, next_model, unique_named, WebviewState, MonitorWorker
+import queue
+
+check("exact final marker", exact_marker("Verified\nGOAL REACHED", "GOAL REACHED"))
+check("quoted marker rejected", not exact_marker("I will say GOAL REACHED", "GOAL REACHED"))
+check("nonfinal marker rejected", not exact_marker("GOAL REACHED\nMore work", "GOAL REACHED"))
+check("empty transcript cannot establish goal", not refine_state(WebviewState(goal_done=True), "", "GOAL REACHED").goal_done)
+check("normal compaction not context error", CONTEXT_PHRASES.search("auto-compacted") is None)
+check("busy wins even with retry", decide_action(WebviewState(busy=True, retry=bare), cfg)[0] == "observe")
+check("busy wins even with resume", decide_action(WebviewState(busy=True, resume=bare), cfg)[0] == "observe")
+check("freeinference quota recognized", detect_limit_notice(["Daily cost quota exceeded"])[0] is not None)
+check("fallback ordered", next_model(["one", "two"], "one") == "two")
+check("fallback never wraps", next_model(["one", "two"], "two") is None)
+check("unknown model rejected", next_model(["one", "two"], "other") is None)
+check("duplicate model labels rejected", next_model(["one", "one"], "one") is None)
+check("unique exact control", unique_named([bare], "Approve", ("ButtonControl",)) is bare)
+check("duplicate control rejected", unique_named([bare, bare], "Approve", ("ButtonControl",)) is None)
+check("dry run default", DEFAULT_CONFIG["dry_run"] is True)
+w = MonitorWorker(queue.Queue(), cfg)
+w.retry_count = cfg["max_retries"]
+w._handle_retry(bare)
+check("retry cap stops", w.state == w.IDLE)
+w = MonitorWorker(queue.Queue(), cfg)
+w.pending_send = True
+w._note_activity(WebviewState(busy=True))
+check("busy acknowledges prior send", not w.pending_send)
+w = MonitorWorker(queue.Queue(), cfg)
+w.hwnd = 1
+w._send_now()
+check("manual resume without claim does not send", w.goal_sends == 0)
 
 print()
 if FAILURES:

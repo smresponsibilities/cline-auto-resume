@@ -61,9 +61,15 @@ DEFAULT_CONFIG = {
     "auto_retry": True,           # click "Retry" after an API error
     "api_retry_wait_s": 30,
     "max_retries": 6,
+    "max_run_minutes": 360,
+    "max_unknown_limit_minutes": 30,
+    "freeinference_daily_reset": False,
+    "model_fallback_labels": [],
+    "auto_model_switch": False,
+
     "retry_wait_s": 600,
     "auto_continue": False,       # send the message when the task sits idle
-    "dry_run": False,             # report every action instead of clicking/typing
+    "dry_run": True,             # report every action instead of clicking/typing
     "goal": "",                   # keep the chat working toward this; empty = off
     "goal_done_marker": "GOAL REACHED",  # the agent ends its final message with this
     "goal_max_sends": 30,         # safety cap on continue messages per chat
@@ -86,6 +92,24 @@ DEFAULT_CONFIG = {
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+
+# Explicit pointer-sized return types on 64-bit Windows.
+for _dll, _name, _restype, _args in (
+    (kernel32, "CreateMutexW", ctypes.wintypes.HANDLE, [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]),
+    (kernel32, "OpenMutexW", ctypes.wintypes.HANDLE, [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]),
+    (kernel32, "CloseHandle", ctypes.wintypes.BOOL, [ctypes.wintypes.HANDLE]),
+    (kernel32, "ReleaseMutex", ctypes.wintypes.BOOL, [ctypes.wintypes.HANDLE]),
+    (kernel32, "GlobalAlloc", ctypes.c_void_p, [ctypes.wintypes.UINT, ctypes.c_size_t]),
+    (kernel32, "GlobalLock", ctypes.c_void_p, [ctypes.c_void_p]),
+    (kernel32, "GlobalUnlock", ctypes.wintypes.BOOL, [ctypes.c_void_p]),
+    (kernel32, "GlobalFree", ctypes.c_void_p, [ctypes.c_void_p]),
+    (user32, "SetClipboardData", ctypes.wintypes.HANDLE, [ctypes.wintypes.UINT, ctypes.wintypes.HANDLE]),
+    (user32, "GetForegroundWindow", ctypes.wintypes.HWND, []),
+    (user32, "SetForegroundWindow", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND]),
+    (user32, "IsWindow", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND]),
+):
+    _fn = getattr(_dll, _name)
+    _fn.restype, _fn.argtypes = _restype, _args
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -234,7 +258,6 @@ def claim_window(hwnd):
     if not handle:
         return None
     if ctypes.windll.kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
-        ctypes.windll.kernel32.ReleaseMutex(handle)
         ctypes.windll.kernel32.CloseHandle(handle)
         return None
     return handle
@@ -350,13 +373,13 @@ LIMIT_PHRASES = re.compile(
     r"(rate limit(?:ing)? (?:is )?(?:active|reached)|usage limit (?:reached|exceeded)|"
     r"(?:reached|hit|exceeded) (?:your |the )?(?:usage|daily|free|weekly) limit|"
     r"credit balance is too low|insufficient (?:credits|balance)|"
-    r"quota (?:exceeded|exhausted)|429\s*[:\-]?\s*too many requests)", re.I)
+    r"(?:daily cost quota|quota) (?:exceeded|exhausted)|429\s*[:\-]?\s*too many requests)", re.I)
 
 # Context-full signals. Cline shows no context meter through UIA, so the
 # trigger is the wording the app and the API produce when the window is full.
 CONTEXT_PHRASES = re.compile(
     r"(context (?:window|length)[^\n]{0,30}(?:full|exhaust|exceed|limit)|"
-    r"prompt is too long|too many tokens|token limit|auto-?compact(?:ed|ing)?|"
+    r"prompt is too long|too many tokens|token limit|"
     r"context low|beyond the context|exceeds the maximum context)", re.I)
 HANDOVER_READY = "handover ready"
 
@@ -484,7 +507,7 @@ def read_state(root, goal_marker=None):
     phrase, reset = detect_limit_notice(texts)
     ctx = next((t for t in texts if CONTEXT_PHRASES.search(t)), None)
     joined = "\n".join(texts)
-    goal_done = bool(goal_marker) and goal_marker.casefold() in joined.casefold()
+    goal_done = exact_marker(joined, goal_marker)
     stop = button_by_names(nodes, STOP_NAMES)
     if stop is None:
         # The desktop app names it "Stop agent" while a turn is running.
@@ -509,9 +532,28 @@ def read_state(root, goal_marker=None):
         limit_reset=reset,
         context_phrase=ctx,
         goal_done=goal_done,
-        handover_ready=HANDOVER_READY in joined.casefold(),
+        handover_ready=exact_marker(joined, HANDOVER_READY),
         texts=texts)
     return state
+
+
+def exact_marker(text, marker):
+    lines = (text or "").strip().splitlines()
+    return bool(marker and lines and lines[-1].strip().casefold() == marker.strip().casefold())
+
+
+def unique_named(nodes, label, kinds):
+    matches = [n for n in nodes if n.visible and n.type in kinds and n.name.strip() == label]
+    return matches[0] if len(matches) == 1 else None
+
+
+def next_model(labels, current):
+    if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
+        return None
+    if len(labels) != len(set(labels)) or current not in labels:
+        return None
+    index = labels.index(current) + 1
+    return labels[index] if index < len(labels) else None
 
 
 def goal_decision(goal, goal_done, sends, max_sends):
@@ -531,13 +573,14 @@ def refine_state(state, tail, goal_marker=None):
     conversation itself triggered 'GOAL REACHED' from a test string quoted two
     hours earlier, so whole-transcript matching is unusable."""
     if not tail:
+        state.goal_done = state.handover_ready = False
         return state
     phrase, reset = detect_limit_notice([tail])
     state.limit_phrase, state.limit_reset = phrase, reset
     match = CONTEXT_PHRASES.search(tail)
     state.context_phrase = match.group(0) if match else None
-    state.goal_done = bool(goal_marker) and goal_marker.casefold() in tail.casefold()
-    state.handover_ready = HANDOVER_READY in tail.casefold()
+    state.goal_done = exact_marker(tail, goal_marker)
+    state.handover_ready = exact_marker(tail, HANDOVER_READY)
     return state
 
 
@@ -557,6 +600,10 @@ def decide_action(state, cfg, now=None):
       observe — everything else (including a busy turn: never interrupt it).
     """
     now = now or dt.datetime.now()
+    if state.busy:
+        return ("observe", None)
+    if state.limit_phrase:
+        return ("wait_limit", state.limit_reset)
     if state.resume is not None:
         return ("resume", state.resume) if cfg.get("auto_resume") else ("observe", None)
     if state.approve is not None:
@@ -623,9 +670,8 @@ class ClineUI:
         candidates = []
         if self.worker.hwnd:
             candidates.append(self.worker.hwnd)
-        for hwnd, _t, _r in enum_vscode_windows():
-            if hwnd not in candidates:
-                candidates.append(hwnd)
+        if not candidates:
+            raise RuntimeError("Select and claim a Cline window first")
         last = None
         for look in range(2):
             for hwnd in candidates:
@@ -651,13 +697,42 @@ class ClineUI:
         """Follow the window that actually holds the webview (claim included)."""
         if hwnd == self.worker.hwnd:
             return
-        self.worker.hwnd = hwnd
-        if self.worker.state == self.worker.MONITORING:
-            self.worker.release_claim()
-            try:
-                self.worker.claim = claim_window(hwnd)
-            except Exception:
-                pass
+        raise RuntimeError("Window changed; explicit selection required")
+
+    def switch_model(self, labels):
+        """Experimental exact-label fallback; no global credentials or settings edits."""
+        if self.worker.cfg.get("dry_run"):
+            self.worker.log("DRY-RUN: model fallback considered; no picker touched")
+            return False
+        doc = self.webview_root(self.snapshot())
+        if doc is None or read_state(doc).busy or not isinstance(labels, list):
+            return False
+        kinds = ("ButtonControl", "ComboBoxControl")
+        nodes = list(doc.walk())
+        current = [(label, unique_named(nodes, label, kinds)) for label in labels]
+        current = [(label, control) for label, control in current if control is not None]
+        if len(current) != 1:
+            return False
+        label, picker = current[0]
+        target = next_model(labels, label)
+        if target is None:
+            return False
+        self.click(picker)
+        time.sleep(0.5)
+        doc = self.webview_root(self.snapshot())
+        if doc is None or read_state(doc).busy:
+            return False
+        option = unique_named(doc.walk(), target, ("ListItemControl", "MenuItemControl", "RadioButtonControl"))
+        if option is None:
+            return False
+        self.click(option)
+        time.sleep(0.5)
+        doc = self.webview_root(self.snapshot())
+        if doc is None:
+            return False
+        nodes = list(doc.walk())
+        return (unique_named(nodes, target, kinds) is not None and
+                unique_named(nodes, label, kinds) is None)
 
     def _read(self, win):
         return read_uia_tree(win)
@@ -715,6 +790,8 @@ class ClineUI:
         time.sleep(0.15)
         if user32.GetForegroundWindow() != self.worker.hwnd or not prompt.control.HasKeyboardFocus:
             raise RuntimeError("Composer focus could not be verified")
+        if self._value(prompt) != "":
+            raise RuntimeError("Composer has an existing draft or cannot be read")
         wrote_value = False
         try:
             pattern = prompt.control.GetValuePattern()
@@ -733,8 +810,11 @@ class ClineUI:
                 raise RuntimeError("Could not type or paste the message")
             self.worker.guard.mark_own_input()
             auto.SendKeys("^v", interval=0.01, waitTime=0.05)
-        if self._value(prompt) not in ("", text):
+        if self._value(prompt) != text.strip():
             raise RuntimeError("Composer holds a different draft; not pressing Enter")
+        if (self.worker._stop_event.is_set() or not self.worker.cmds.empty() or
+                user32.GetForegroundWindow() != self.worker.hwnd or not prompt.control.HasKeyboardFocus):
+            raise RuntimeError("Composer focus or ownership changed; draft left unsent")
         self.worker.guard.mark_own_input()
         auto.SendKeys("{Enter}", waitTime=0.2)
 
@@ -746,7 +826,7 @@ class ClineUI:
             try:
                 return node.control.GetTextPattern().DocumentRange.GetText(-1).strip()
             except Exception:
-                return ""
+                return None
 
 
 def state_texts(node):
@@ -804,6 +884,8 @@ class MonitorWorker(threading.Thread):
         self.goal_sent = False
         self.handover_active = False
         self.handover_attempts = 0
+        self.run_deadline = None
+        self.pending_send = False
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -829,7 +911,7 @@ class MonitorWorker(threading.Thread):
 
     def _pick_window(self, wins):
         free = [hwnd for hwnd, _, _ in wins if not claimed(hwnd)]
-        return free[0] if free else (wins[0][0] if wins else None)
+        return free[0] if free else None
 
     def _get_window(self):
         if not self.hwnd or not user32.IsWindow(self.hwnd):
@@ -863,7 +945,8 @@ class MonitorWorker(threading.Thread):
             if name == "refresh_windows":
                 wins = self._enum_windows()
                 if self.hwnd and self.hwnd not in {h for h, _, _ in wins}:
-                    self.hwnd = self._pick_window(wins)
+                    self._stop_watching()
+                    self.hwnd = None
                 self.emit("windows", [(h, t) for h, t, _ in wins])
             elif name == "select_window":
                 if self.state != self.IDLE:
@@ -882,6 +965,8 @@ class MonitorWorker(threading.Thread):
                 self._send_now()
 
     def _begin(self):
+        if self.state != self.IDLE:
+            return
         if not self.hwnd:
             wins = self._enum_windows()
             if wins:
@@ -893,8 +978,16 @@ class MonitorWorker(threading.Thread):
         if not self.claim and not self._claim():
             self.log("Another copy of this tool is already watching that window.", "warn")
             return
+        self.goal_sends = 0
+        self.goal_sent = False
+        self.handover_active = False
+        self.handover_attempts = 0
+        self.retry_count = 0
+        self.retry_wait_until = 0
+        self.pending_send = False
+        self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
         if self.cfg.get("keep_awake", True):
-            keep_awake(False)
+            keep_awake(True)
         delay = self.cfg.get("start_delay_s", 0)
         if delay <= 0:
             self.state = self.MONITORING
@@ -938,6 +1031,10 @@ class MonitorWorker(threading.Thread):
             self.log(f"Watching the Cline panel in VS Code (hwnd={self.hwnd}).")
         if self.state != self.MONITORING or self.hwnd is None:
             return
+        if self.run_deadline is not None and time.monotonic() >= self.run_deadline:
+            self.log("Watch deadline reached; stopping without interrupting Cline.", "warn")
+            self._stop_watching()
+            return
         if time.monotonic() < self.next_scan:
             return
         self.next_scan = time.monotonic() + self.cfg.get("scan_interval_s", 20)
@@ -958,7 +1055,7 @@ class MonitorWorker(threading.Thread):
             action=action, busy=state.busy, limit=state.limit_phrase,
             reset=str(state.limit_reset) if state.limit_reset else None,
             context=state.context_phrase))
-        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done,
+        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done and self.goal_sent and not state.busy,
                                  self.goal_sends, self.cfg.get("goal_max_sends", 30))
         if decision == "stop_done":
             self.log("GOAL REACHED — stopping the watcher. Goal: %s"
@@ -970,7 +1067,9 @@ class MonitorWorker(threading.Thread):
                      % self.cfg.get("goal_max_sends", 30), "warn")
             self._stop_watching()
             return
-        if (state.context_phrase and self.cfg.get("auto_handover")
+        if state.busy:
+            return
+        if (state.context_phrase and not state.limit_phrase and not state.approve and not state.retry and not state.resume and self.cfg.get("auto_handover")
                 and not self.handover_active and self.handover_attempts >= 0):
             self._handover(state)
             return
@@ -991,6 +1090,18 @@ class MonitorWorker(threading.Thread):
         now = time.monotonic()
         if now < self.retry_wait_until:
             return
+        if self.retry_count >= self.cfg.get("max_retries", 6):
+            try:
+                if not self.limit_seen_at and self.cfg.get("auto_model_switch") and self.ui.switch_model(self.cfg.get("model_fallback_labels", [])):
+                    self.log("Verified model fallback; restarting bounded retry budget.")
+                    self.retry_count = 0
+                    self.retry_wait_until = now + self.cfg.get("api_retry_wait_s", 30)
+                    return
+            except Exception:
+                pass
+            self.log("Retry cap reached; model switch unavailable or unverified. Stopping.", "warn")
+            self._stop_watching()
+            return
         self.log("API error with a Retry button; clicking it.")
         self.ui.click(button)
         self.retry_count += 1
@@ -1002,21 +1113,21 @@ class MonitorWorker(threading.Thread):
         now = dt.datetime.now()
         if self.limit_seen_at is None:
             self.limit_seen_at = now
-        if state.limit_reset and state.limit_reset != self.reset_at:
-            self.reset_at = state.limit_reset
-            self.log(f"Limit notice: {state.limit_phrase!r} — reset at {self.reset_at:%H:%M}.")
-        if self.cfg.get("keep_awake", True):
-            keep_awake(True)
-        if not state.limit_reset and not state.limit_phrase:
-            return                                   # notice is gone; the next scan re-decides
         if self.reset_at is None:
-            # No reset time anywhere: wait until the notice disappears, at most
-            # 5 hours (the length of the usual window) instead of retrying blind.
-            if now - self.limit_seen_at > dt.timedelta(hours=5):
-                self.log("No reset time for 5 h; giving up on this notice.", "warn")
-                self.limit_seen_at = None
+            if self.cfg.get("freeinference_daily_reset") and re.search(r"daily cost quota exceeded|daily quota exceeded|daily_quota_exceeded", state.limit_phrase or "", re.I):
+                utc = dt.datetime.now(dt.timezone.utc)
+                self.reset_at = (utc + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone().replace(tzinfo=None)
+            else:
+                self.reset_at = state.limit_reset
+        if self.reset_at is None:
+            if now - self.limit_seen_at >= dt.timedelta(minutes=self.cfg.get("max_unknown_limit_minutes", 30)):
+                self.log("Limit reset unknown; stopping instead of retrying blindly.", "warn")
+                self._stop_watching()
         elif now >= self.reset_at + dt.timedelta(seconds=self.cfg.get("send_delay_after_reset_s", 60)):
-            self._send_resume_message()
+            if state.retry is not None and self.cfg.get("auto_retry"):
+                self._handle_retry(state.retry)
+            elif not state.approve and not state.resume and state.prompt:
+                self._send_resume_message()
 
     def _handle_send(self, state):
         now = time.monotonic()
@@ -1029,10 +1140,13 @@ class MonitorWorker(threading.Thread):
 
     def _send_resume_message(self):
         self.log("Limit reset; sending the resume message.")
-        self._send_message()
-        self.reset_at = self.limit_seen_at = None
+        if self._send_message():
+            self.reset_at = self.limit_seen_at = None
 
     def _send_now(self):
+        if self.state != self.MONITORING or not self.claim:
+            self.log("Start and claim the selected window before manual resume.", "warn")
+            return
         if self.hwnd is None:
             self.log("No window selected.", "warn")
             return
@@ -1056,14 +1170,17 @@ class MonitorWorker(threading.Thread):
             if doc is None:
                 raise RuntimeError("Cline webview not found")
             state = read_state(doc, self.cfg.get("goal_done_marker"))
-            if state.prompt is None:
-                raise RuntimeError("chat input not found")
+            if (state.prompt is None or state.busy or state.approve or state.resume or state.retry or
+                    self.pending_send or not self.claim or self._stop_event.is_set() or not self.cmds.empty()):
+                raise RuntimeError("Composer unavailable, busy or previous send unconfirmed")
             message = self.cfg.get("message", "")
             if self.cfg.get("goal") and not self.goal_sent:
                 message = ("Work toward this goal: %s\nWhen the goal is fully reached, "
                            "end your message with exactly: %s\n\n%s"
                            % (self.cfg["goal"],
                               self.cfg.get("goal_done_marker", "GOAL REACHED"), message))
+            if not self.cfg.get("dry_run"):
+                self.pending_send = True
             self.ui.send(state.prompt, message)
             self.goal_sent = True
             self.goal_sends += 1
@@ -1071,14 +1188,23 @@ class MonitorWorker(threading.Thread):
             self.retry_count = 0
             self.emit("status", dict(action="sent", busy=False, limit=None, reset=None))
             self.log("Message sent (%d under the current goal)." % self.goal_sends)
+            return True
         except RuntimeError as exc:
             self.log(f"Send failed: {exc}", "warn")
         except Exception as exc:
             self.log(f"Send failed: {exc!r}", "warn")
+        if self.pending_send:
+            self.log("Send outcome uncertain; inspect the composer/session before restarting.", "warn")
+            self._stop_watching()
+        return False
 
     def _handover(self, state):
         """Context is full: get a handover from the agent, start a fresh chat,
         and continue the work there."""
+        if self.cfg.get("dry_run"):
+            self.log("DRY-RUN: would request a handover; no chat navigation")
+            self.handover_attempts = -1000
+            return
         self.handover_attempts += 1
         self.handover_active = True
         self.log("Context full (%r) — asking the agent for a handover."
@@ -1095,8 +1221,10 @@ class MonitorWorker(threading.Thread):
             return
         deadline = time.monotonic() + self.cfg.get("handover_max_wait_s", 300)
         doc, handover = None, ""
-        while time.monotonic() < deadline:
-            time.sleep(5)
+        while time.monotonic() < min(deadline, self.run_deadline or deadline):
+            if self._stop_event.wait(1) or not self.cmds.empty():
+                self.handover_active = False
+                return
             try:
                 doc = self.ui.webview_root(self.ui.snapshot())
                 st = read_state(doc, self.cfg.get("goal_done_marker"))
@@ -1138,8 +1266,8 @@ class MonitorWorker(threading.Thread):
                            self.cfg.get("goal_done_marker", "GOAL REACHED")))
         self.ui.send(st.prompt, message)
         self.log("Handover sent into the fresh chat; watching it now.")
-        self.goal_sends = 0
-        self.goal_sent = False
+        self.goal_sends += 1
+        self.goal_sent = True
         self.handover_active = False
         self.handover_attempts = 0
         self.idle_since = None
@@ -1149,6 +1277,13 @@ class MonitorWorker(threading.Thread):
         """Anything pending (button, notice, busy turn) resets the idle clock."""
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
+        if state.busy:
+            self.pending_send = False
+        if not state.retry and not state.limit_phrase:
+            self.retry_count = 0
+            self.retry_wait_until = 0
+        if not state.limit_phrase:
+            self.reset_at = self.limit_seen_at = None
 
 
 # --- the window ----------------------------------------------------------------
@@ -1166,6 +1301,7 @@ class App(tk.Tk):
         self.worker = MonitorWorker(queue.Queue(), cfg)
         self.windows = []
         self._build()
+        self.worker.start()
         self.after(200, self._poll)
 
     def _build(self):
@@ -1174,7 +1310,7 @@ class App(tk.Tk):
         top.pack(fill="x", **pad)
         tk.Label(top, text="App window:", bg=DARK_BG, fg=DARK_FG).pack(side="left")
         self.window_var = tk.StringVar()
-        self.window_box = ttk.Combobox(top, textvariable=self.window_var, width=38)
+        self.window_box = ttk.Combobox(top, textvariable=self.window_var, width=38, state="readonly")
         self.window_box.pack(side="left", padx=6)
         tk.Button(top, text="Refresh", bg="#2b2d31", fg=DARK_FG,
                   command=self.refresh_windows).pack(side="left")
@@ -1295,6 +1431,7 @@ class App(tk.Tk):
 
     def on_close(self):
         self.worker.shutdown()
+        self.worker.join(timeout=2)
         save_config(self.cfg)
         self.destroy()
 
@@ -1307,8 +1444,11 @@ def load_config(path=None, defaults=None):
             for key, value in json.load(f).items():
                 if key in cfg:
                     cfg[key] = value
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
+    for key, default in (DEFAULT_CONFIG if defaults is None else defaults).items():
+        if type(cfg.get(key)) is not type(default) or (type(default) is int and cfg[key] <= 0):
+            cfg[key] = default
     return cfg
 
 
@@ -1316,8 +1456,10 @@ def save_config(cfg, path=None):
     path = path or CONFIG_PATH
     data = {key: cfg.get(key) for key in DEFAULT_CONFIG}
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        temp = path + ".%d.tmp" % os.getpid()
+        with open(temp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+        os.replace(temp, path)
     except OSError:
         pass
 
