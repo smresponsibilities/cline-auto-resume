@@ -17,7 +17,7 @@ accessibility tree and acts on the state it finds:
 | `Resume Task` button | clicks it | *auto_resume* (on) |
 | `Approve` / `Reject` permission prompt | clicks `Approve`, never `Reject` | *auto_approve* (off) |
 | `Retry` button after an API error | clicks it with growing backoff (30 s × n, capped 10 min) | *auto_retry* (on) |
-| Rate-limit / credit-limit notice | remembers the reset time and sends your message 1 min after the reset; no time in the notice → waits for it to clear, at most 5 h | always on |
+| Rate-limit / credit-limit notice | remembers the reset time and sends your message 1 min after the reset; no time in the notice → stops after a bounded wait (default 30 min) | always on |
 | Task finished, nothing pending | sends your continue message after a quiet delay (3 min) | *auto_continue* (off) |
 
 It never types into a task that is mid-turn (a visible Stop button or a
@@ -50,7 +50,7 @@ Tick **auto_handover** and on a full-context signal the tool:
    for it to end with `HANDOVER READY` (up to 5 min),
 2. lifts the handover text out of the transcript,
 3. clicks **New session**, pastes the handover into the fresh chat with your
-   goal attached, and keeps watching there — send counters reset.
+   goal attached, and keeps watching there — the total send budget remains in force.
 
 Failed handovers retry once, then give up and log the handover text so nothing
 is lost. Long messages are delivered by clipboard paste: newlines and
@@ -105,7 +105,7 @@ Settings persist to `cline_auto_continue_config.json`, the log to
 ## Test it
 
 ```powershell
-py test_cline.py                       # 49 checks, no UI Automation needed
+py test_cline.py                       # regression checks, no live UI Automation needed
 py tools\probe_cline_ui.py list        # which Cline host windows are visible
 py tools\probe_cline_ui.py dump code   # the real control names the matcher uses
 py tools\gui_smoke.py                  # builds the panel headlessly, closes it
@@ -125,8 +125,7 @@ the current Cline desktop app.
 
 - The reset time is parsed from the notice text (`Resets at 2:40 PM`,
   `try again in 4:30`, `for the next 45 seconds`, weekday forms). A notice with
-  no parseable time waits until the notice disappears, at most 5 hours — the
-  same fail-safe the Claude tool uses, instead of retrying blind.
+  no parseable time waits until the notice disappears, for at most the configured unknown-limit wait (default 30 minutes), then stops instead of retrying blind.
 - Cline's own **Auto-approve** setting does the same job as *auto_approve*
   natively and is the better tool when you trust a task; this option exists for
   prompts you did not pre-authorise.

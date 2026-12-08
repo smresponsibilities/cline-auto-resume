@@ -44,7 +44,7 @@ import threading
 import time
 import tkinter as tk
 from dataclasses import dataclass, field
-from tkinter import ttk
+from tkinter import ttk, messagebox, simpledialog
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "cline_auto_continue_config.json")
@@ -63,6 +63,7 @@ DEFAULT_CONFIG = {
     "max_retries": 6,
     "max_run_minutes": 360,
     "max_unknown_limit_minutes": 30,
+    "send_ack_timeout_s": 120,
     "freeinference_daily_reset": False,
     "model_fallback_labels": [],
     "auto_model_switch": False,
@@ -558,9 +559,7 @@ def next_model(labels, current):
 
 def goal_decision(goal, goal_done, sends, max_sends):
     """Pure goal-state machine: 'stop_done' | 'stop_cap' | 'continue'."""
-    if not goal:
-        return "continue"
-    if goal_done:
+    if goal and goal_done:
         return "stop_done"
     if sends >= max_sends:
         return "stop_cap"
@@ -762,8 +761,10 @@ class ClineUI:
                             % node.name.strip()[:60])
             return True
         import uiautomation as auto
-        if self.worker._stop_event.is_set() or not self.worker.cmds.empty():
-            raise RuntimeError("Pending command; action deferred")
+        if (not self.worker.claim or self.worker.state != self.worker.MONITORING or
+                self.worker._stop_event.is_set() or not self.worker.cmds.empty() or
+                (self.worker.run_deadline is not None and time.monotonic() >= self.worker.run_deadline)):
+            raise RuntimeError("No active claim, pending command or deadline; action deferred")
         if self.worker.guard.user_busy():
             raise RuntimeError("Someone is using the mouse; action deferred")
         self.worker._focus_window(self.worker.hwnd)
@@ -779,8 +780,8 @@ class ClineUI:
         """Type the message into the chat input and press Enter."""
         if self.worker.cfg.get("dry_run"):
             self.clicks += 1
-            self.worker.log("DRY-RUN: would type %r into the composer and press "
-                            "Enter, as you (typed nothing)" % text[:80])
+            self.worker.log("DRY-RUN: would type %d characters into the composer and press "
+                            "Enter (typed nothing)" % len(text))
             return True
         import uiautomation as auto
         if self.worker.guard.user_busy():
@@ -886,6 +887,9 @@ class MonitorWorker(threading.Thread):
         self.handover_attempts = 0
         self.run_deadline = None
         self.pending_send = False
+        self.pending_tail = ""
+        self.pending_since = None
+        self.goal_acknowledged = False
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -985,6 +989,9 @@ class MonitorWorker(threading.Thread):
         self.retry_count = 0
         self.retry_wait_until = 0
         self.pending_send = False
+        self.pending_tail = ""
+        self.pending_since = None
+        self.goal_acknowledged = False
         self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
         if self.cfg.get("keep_awake", True):
             keep_awake(True)
@@ -1050,19 +1057,23 @@ class MonitorWorker(threading.Thread):
         tail = last_assistant_text(doc, state.prompt) if state.prompt is not None else ""
         state = refine_state(state, tail, self.cfg.get("goal_done_marker"))
         action, target = decide_action(state, self.cfg)
-        self._note_activity(state)
+        self._note_activity(state, tail)
+        if self.pending_send:
+            if self.pending_since is not None and time.monotonic() - self.pending_since >= self.cfg.get("send_ack_timeout_s", 120):
+                self.log("Continuation acknowledgement timed out; inspect the chat before restarting.", "warn")
+                self._stop_watching()
+            return
         self.emit("status", dict(
             action=action, busy=state.busy, limit=state.limit_phrase,
             reset=str(state.limit_reset) if state.limit_reset else None,
             context=state.context_phrase))
-        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done and self.goal_sent and not state.busy,
+        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done and self.goal_acknowledged and not state.busy,
                                  self.goal_sends, self.cfg.get("goal_max_sends", 30))
         if decision == "stop_done":
-            self.log("GOAL REACHED — stopping the watcher. Goal: %s"
-                     % self.cfg.get("goal", "")[:120])
+            self.log("Goal marker observed; stopping watcher. Verify acceptance evidence independently.")
             self._stop_watching()
             return
-        if decision == "stop_cap":
+        if decision == "stop_cap" and not state.busy:
             self.log("Goal send cap (%d) reached without the marker; stopping."
                      % self.cfg.get("goal_max_sends", 30), "warn")
             self._stop_watching()
@@ -1180,6 +1191,8 @@ class MonitorWorker(threading.Thread):
                            % (self.cfg["goal"],
                               self.cfg.get("goal_done_marker", "GOAL REACHED"), message))
             if not self.cfg.get("dry_run"):
+                self.pending_tail = last_assistant_text(doc, state.prompt)
+                self.pending_since = time.monotonic()
                 self.pending_send = True
             self.ui.send(state.prompt, message)
             self.goal_sent = True
@@ -1266,6 +1279,10 @@ class MonitorWorker(threading.Thread):
                            self.cfg.get("goal_done_marker", "GOAL REACHED")))
         self.ui.send(st.prompt, message)
         self.log("Handover sent into the fresh chat; watching it now.")
+        self.goal_acknowledged = False
+        self.pending_tail = ""
+        self.pending_since = time.monotonic()
+        self.pending_send = True
         self.goal_sends += 1
         self.goal_sent = True
         self.handover_active = False
@@ -1273,12 +1290,16 @@ class MonitorWorker(threading.Thread):
         self.idle_since = None
         self.reset_at = self.limit_seen_at = None
 
-    def _note_activity(self, state):
+    def _note_activity(self, state, tail=""):
         """Anything pending (button, notice, busy turn) resets the idle clock."""
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
-        if state.busy:
+        if self.pending_send and (state.busy or (tail and tail != self.pending_tail)):
             self.pending_send = False
+            self.pending_since = None
+            self.goal_acknowledged = bool(tail and tail != self.pending_tail)
+        elif self.goal_sent and tail and tail != self.pending_tail:
+            self.goal_acknowledged = True
         if not state.retry and not state.limit_phrase:
             self.retry_count = 0
             self.retry_wait_until = 0
@@ -1297,7 +1318,7 @@ class App(tk.Tk):
         self.cfg = cfg
         self.title("Cline Auto-Resume")
         self.configure(bg=DARK_BG)
-        self.geometry("420x560")
+        self.geometry("480x660")
         self.worker = MonitorWorker(queue.Queue(), cfg)
         self.windows = []
         self._build()
@@ -1355,6 +1376,8 @@ class App(tk.Tk):
         tk.Entry(self, textvariable=self.goal_var, bg="#2b2d31", fg=DARK_FG,
                  insertbackground=DARK_FG).pack(fill="x", padx=10)
         self.goal_var.trace_add("write", lambda *_: self._save_options())
+        tk.Button(self, text="Night limit / model fallback settings", bg="#2b2d31", fg=DARK_FG,
+                  command=self._night_settings).pack(fill="x", padx=10, pady=4)
 
         tk.Label(self, text="Message to send:", bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
         self.message_box = tk.Text(self, height=3, bg="#2b2d31", fg=DARK_FG,
@@ -1366,6 +1389,31 @@ class App(tk.Tk):
         tk.Label(self, text="Log:", bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
         self.log_box = tk.Listbox(self, bg="#151619", fg=DARK_FG, height=8)
         self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    def _night_settings(self):
+        if self.worker.state != self.worker.IDLE:
+            messagebox.showwarning("Stop first", "Stop watching before changing model and runtime settings.", parent=self)
+            return
+        minutes = simpledialog.askinteger("Night budget", "Maximum minutes (1–1440):", parent=self,
+                                          initialvalue=self.cfg["max_run_minutes"], minvalue=1, maxvalue=1440)
+        if minutes is None:
+            return
+        labels = simpledialog.askstring("Model fallback", "Exact UIA picker labels, comma separated (current model first). Leave empty to disable:",
+                                        initialvalue=", ".join(self.cfg["model_fallback_labels"]), parent=self)
+        if labels is None:
+            return
+        models = [label.strip() for label in labels.split(",") if label.strip()]
+        if len(models) != len(set(models)):
+            messagebox.showerror("Duplicate label", "Model labels must be unique.", parent=self)
+            return
+        enable = len(models) > 1 and messagebox.askyesno("Experimental fallback",
+                    "Enable only after you have verified these exact labels in a disposable chat. Enable now?", parent=self)
+        free = messagebox.askyesno("FreeInference", "Is this session using FreeInference? Only then enable midnight UTC quota recovery.", parent=self)
+        payload = {"max_run_minutes": minutes, "model_fallback_labels": models,
+                   "auto_model_switch": enable, "freeinference_daily_reset": free}
+        self.cfg.update(payload)
+        self.worker.command("config", payload)
+        save_config(self.cfg)
 
     def _save_options(self):
         payload = {key: var.get() for key, var in self.option_vars.items()}

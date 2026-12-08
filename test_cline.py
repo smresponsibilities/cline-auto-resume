@@ -239,7 +239,7 @@ check("dry-run click reports and does not touch the control",
       fake.lines)
 check("dry-run send reports and does not touch the control",
       ui.send(bare, "please continue") is True
-      and any("would type" in l and "please continue" in l for l in fake.lines),
+      and any("would type" in l and "15 characters" in l for l in fake.lines),
       fake.lines)
 fake_real = FakeWorker({**cfg, "dry_run": False})
 ui_real = ClineUI(fake_real)
@@ -280,6 +280,17 @@ w = MonitorWorker(queue.Queue(), cfg)
 w.hwnd = 1
 w._send_now()
 check("manual resume without claim does not send", w.goal_sends == 0)
+
+w = MonitorWorker(queue.Queue(), cfg)
+w.pending_send = True
+w.pending_tail = "older response"
+w._note_activity(WebviewState(), "new response")
+check("fast turn acknowledgement", not w.pending_send and w.goal_acknowledged)
+w = MonitorWorker(queue.Queue(), cfg)
+w.pending_send = True
+w.pending_tail = "same response"
+w._note_activity(WebviewState(), "same response")
+check("unchanged transcript cannot acknowledge send", w.pending_send)
 
 print()
 if FAILURES:
