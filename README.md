@@ -1,0 +1,138 @@
+# Cline Auto-Resume for Windows
+
+**Don't let a finished API call, a rate limit, a permission prompt, or a full
+context window leave your Cline task hanging.** This is a sibling of
+[claude-desktop-auto-resume](https://github.com/MichalCholajczyk/claude-desktop-auto-resume)
+built for **Cline** — both the VS Code extension and the Cline desktop app —
+with the same approach: it reads the interface like a screen reader (Windows UI
+Automation). No screenshots, no OCR, no monkey-patching.
+
+## What it does
+
+Watches the window that hosts Cline. Every ~20 seconds it reads the webview's
+accessibility tree and acts on the state it finds:
+
+| State it sees | What it does | Option |
+|---|---|---|
+| `Resume Task` button | clicks it | *auto_resume* (on) |
+| `Approve` / `Reject` permission prompt | clicks `Approve`, never `Reject` | *auto_approve* (off) |
+| `Retry` button after an API error | clicks it with growing backoff (30 s × n, capped 10 min) | *auto_retry* (on) |
+| Rate-limit / credit-limit notice | remembers the reset time and sends your message 1 min after the reset; no time in the notice → waits for it to clear, at most 5 h | always on |
+| Task finished, nothing pending | sends your continue message after a quiet delay (3 min) | *auto_continue* (off) |
+
+It never types into a task that is mid-turn (a visible Stop button or a
+`running` status bar means busy), never presses Reject/Deny, holds still while
+you use the mouse or keyboard, keeps the PC awake while a reset wait is armed,
+and only one copy per window runs (mutex claim, like the original).
+
+## Goal mode
+
+Type a goal in the panel's **Goal** box. The first message the watcher sends is
+wrapped:
+
+> Work toward this goal: …
+> When the goal is fully reached, end your message with exactly: GOAL REACHED
+
+The watcher keeps the task going, counts its sends, and **stops the moment the
+agent ends a message with the marker** — or at the safety cap (`goal_max_sends`,
+default 30 per chat). Marker and cap are configurable.
+
+## New chat when the context fills — auto handover
+
+Cline exposes no context meter, so the trigger is the wording the app and API
+produce when the window is full (`prompt is too long`, `context window …
+exceeded`, `auto-compact`, `context low`, …) — matched in the **last assistant
+message only**, so quoted wording from older turns cannot false-trigger it.
+
+Tick **auto_handover** and on a full-context signal the tool:
+
+1. asks the agent for a compact HANDOVER (goal, done, next, gotchas) and waits
+   for it to end with `HANDOVER READY` (up to 5 min),
+2. lifts the handover text out of the transcript,
+3. clicks **New session**, pastes the handover into the fresh chat with your
+   goal attached, and keeps watching there — send counters reset.
+
+Failed handovers retry once, then give up and log the handover text so nothing
+is lost. Long messages are delivered by clipboard paste: newlines and
+UIA-special characters survive a paste, which typed chunks could not
+guarantee.
+
+## Dry run first — nothing typed, nothing clicked
+
+Tick **Dry run** (or set `"dry_run": true` in the config) and press **Start**.
+Everything works exactly as before — scanning, state detection, decisions —
+except every click and every send is logged as
+`DRY-RUN: would click …` / `DRY-RUN: would type … as you` instead of happening.
+When the log looks right, untick Dry run and the same actions go live.
+
+## Different chats, several windows
+
+- The chat **open in the window** is the one the watcher acts on.
+- To check many chats at once, run the sweep — it walks the sidebar, opens each
+  chat, reports what it would do, and (optionally) returns to a chat of your
+  choice. Only sidebar navigation is clicked; nothing is typed into any chat:
+
+  ```powershell
+  py tools\dry_run_sweep.py                          # visit up to 5 chats
+  py tools\dry_run_sweep.py --max 10                 # more chats
+  py tools\dry_run_sweep.py --return-to "my task"    # end on a given chat
+  ```
+
+- Several windows at once: VS Code can open multiple windows each hosting
+  Cline, and the Cline desktop app counts as one more. Start one copy of this
+  tool per window — each claims a different window, so no two copies ever drive
+  the same one.
+
+## Install and run
+
+- Windows 10/11, Python 3.10+ (`py --version`), Cline signed in.
+
+```powershell
+git clone https://github.com/<you>/cline-auto-resume.git
+cd cline-auto-resume
+.\run.bat          # installs uiautomation if missing, opens the panel
+```
+
+or by hand: `py -3 -m pip install --user uiautomation` then
+`py -3 cline_auto_continue.py`.
+
+In the panel: pick the window, tick the options you want, edit the message,
+press **Start** (a 3-second countdown first, so you can let go of the mouse).
+**Resume now…** sends the message immediately; **Stop** stops watching.
+Settings persist to `cline_auto_continue_config.json`, the log to
+`cline_auto_continue.log`.
+
+## Test it
+
+```powershell
+py test_cline.py                       # 49 checks, no UI Automation needed
+py tools\probe_cline_ui.py list        # which Cline host windows are visible
+py tools\probe_cline_ui.py dump code   # the real control names the matcher uses
+py tools\gui_smoke.py                  # builds the panel headlessly, closes it
+```
+
+`dump` also prints a one-line detection verdict (`prompt=… approve=… retry=…
+resume=… busy=… limit=…`) for the webview it recognises. Run it while a task is
+waiting for approval, after an API error, and while rate-limited — those are
+exactly the states the watcher acts on. If a Cline update renames a button or
+the composer placeholder, `dump` shows the new name and every pattern lives in
+one place (`APPROVE_NAMES`, `RETRY_NAMES`, `RESUME_NAMES`, `STOP_NAMES`,
+`PROMPT_PLACEHOLDERS`, `LIMIT_PHRASES`, `CONTEXT_PHRASES`).
+[docs/UIA-NOTES.md](docs/UIA-NOTES.md) records the control names observed in
+the current Cline desktop app.
+
+## Notes and limits
+
+- The reset time is parsed from the notice text (`Resets at 2:40 PM`,
+  `try again in 4:30`, `for the next 45 seconds`, weekday forms). A notice with
+  no parseable time waits until the notice disappears, at most 5 hours — the
+  same fail-safe the Claude tool uses, instead of retrying blind.
+- Cline's own **Auto-approve** setting does the same job as *auto_approve*
+  natively and is the better tool when you trust a task; this option exists for
+  prompts you did not pre-authorise.
+- Detection is text-based, and the transcript signals are scoped to the last
+  assistant message. A chat that quotes error wording in its *final* message
+  can still look like a notice — the phrase shapes (limit+reached) make that
+  unlikely.
+- Like the original, this drives the real mouse and keyboard for clicks and
+  typing — leave the machine alone while it works, and it returns the favour.

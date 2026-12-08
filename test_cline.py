@@ -1,0 +1,257 @@
+﻿# -*- coding: utf-8 -*-
+"""Unit tests for Cline Auto-Resume's pure detection helpers (no UI Automation).
+
+Run:  py test_cline.py
+"""
+
+import datetime as dt
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from cline_auto_continue import (DEFAULT_CONFIG, Node, decide_action,          # noqa: E402
+                                 detect_limit_notice, find_prompt, parse_reset_time,
+                                 read_state)
+
+NOW = dt.datetime(2026, 12, 9, 13, 22, 0)
+FAILURES = []
+
+
+def check(label, cond, got=None):
+    if cond:
+        print(f"  ok  {label}")
+    else:
+        FAILURES.append(label)
+        print(f"FAIL  {label}  (got: {got!r})")
+
+
+def node(name="", kind="GroupControl", parent=None, rect=(0, 0, 10, 10)):
+    n = Node(name, kind, rect)
+    if parent is not None:
+        n.parent = parent
+        parent.children.append(n)
+    return n
+
+
+# --- 1. parse_reset_time -------------------------------------------------------
+check("clock 12h", parse_reset_time("Resets at 2:40 PM", now=NOW)
+      == dt.datetime(2026, 12, 9, 14, 40), parse_reset_time("Resets at 2:40 PM", now=NOW))
+check("clock 24h", parse_reset_time("resets 21:40", now=NOW)
+      == dt.datetime(2026, 12, 9, 21, 40), parse_reset_time("resets 21:40", now=NOW))
+check("countdown 4:30", parse_reset_time("Try again in 4:30", now=NOW)
+      == NOW + dt.timedelta(minutes=4, seconds=30),
+      parse_reset_time("Try again in 4:30", now=NOW))
+check("hours+minutes", parse_reset_time("try again in 2 hr 15 min", now=NOW)
+      == NOW + dt.timedelta(hours=2, minutes=15),
+      parse_reset_time("try again in 2 hr 15 min", now=NOW))
+check("seconds not read as hours", parse_reset_time(
+      "Rate limiting active for the next 45 seconds", now=NOW)
+      == NOW + dt.timedelta(seconds=45),
+      parse_reset_time("Rate limiting active for the next 45 seconds", now=NOW))
+check("minutes", parse_reset_time("Try again after 30 minutes", now=NOW)
+      == NOW + dt.timedelta(minutes=30),
+      parse_reset_time("Try again after 30 minutes", now=NOW))
+check("no time in plain prose", parse_reset_time("The build finished at last.") is None)
+check("stale same-day clock rolls to tomorrow",
+      parse_reset_time("Resets at 9:30 AM", now=dt.datetime(2026, 12, 9, 19, 40))
+      == dt.datetime(2026, 12, 10, 9, 30),
+      parse_reset_time("Resets at 9:30 AM", now=dt.datetime(2026, 12, 9, 19, 40)))
+
+# --- 2. detect_limit_notice ----------------------------------------------------
+phrase, reset = detect_limit_notice(
+    ["Rate limiting active for the next 45 seconds"], now=NOW)
+check("rate-limit notice detected", phrase is not None, phrase)
+check("rate-limit gives its reset", reset == NOW + dt.timedelta(seconds=45), reset)
+
+phrase, reset = detect_limit_notice(
+    ["API Request Failed", "credit balance is too low", "Buy more credits"], now=NOW)
+check("credit-balance notice detected", phrase is not None, phrase)
+
+# --- 3. find_prompt ------------------------------------------------------------
+def composer_tree():
+    doc = node("Cline", "DocumentControl")
+    feed = node("chat messages", "GroupControl", doc)
+    node("Here is my plan for the refactor", "TextControl", feed)
+    box = node("Type a task...", "EditControl", doc, rect=(10, 500, 600, 540))
+    return doc, box
+
+doc, box = composer_tree()
+check("prompt by placeholder", find_prompt(list(doc.walk())) is box)
+
+doc2 = node("Cline", "DocumentControl")
+node("Search", "EditControl", doc2, rect=(0, 0, 150, 24))          # small, top
+box2 = node("", "EditControl", doc2, rect=(10, 500, 600, 540))     # the composer
+check("prompt by position fallback", find_prompt(list(doc2.walk())) is box2)
+
+# --- 4. read_state -------------------------------------------------------------
+def approval_tree():
+    doc, box = composer_tree()
+    actions = node("actions", "GroupControl", doc)
+    approve = node("Approve", "ButtonControl", actions)
+    node("Reject", "ButtonControl", actions)
+    return doc, approve, box
+
+doc, approve, box = approval_tree()
+state = read_state(doc)
+check("approval pair found", state.approve is approve)
+check("prompt still found beside approval", state.prompt is box)
+check("not busy", not state.busy)
+
+doc2 = node("Cline", "DocumentControl")
+node("Auto-approve", "ButtonControl", doc2)               # settings toggle, no Reject beside it
+state2 = read_state(doc2)
+check("lone approve-looking button is not a prompt", state2.approve is None)
+
+doc3, _ = composer_tree()
+errs = node("error", "GroupControl", doc3)
+node("Retry", "ButtonControl", errs)
+node("API Request Failed: 429 Too Many Requests", "TextControl", errs)
+state3 = read_state(doc3)
+check("retry button found", state3.retry is not None)
+check("429 notice triggers limit", state3.limit_phrase is not None, state3.limit_phrase)
+
+doc4, _ = composer_tree()
+node("Resume Task", "ButtonControl", doc4)
+state4 = read_state(doc4)
+check("resume button found", state4.resume is not None)
+
+doc5, _ = composer_tree()
+node("Stop", "ButtonControl", doc5)
+check("stop button means busy", read_state(doc5).busy)
+
+doc10, _ = composer_tree()
+node("Stop agent", "ButtonControl", doc10)
+check("'Stop agent' means busy (desktop app)", read_state(doc10).busy)
+
+doc11, _ = composer_tree()
+node("running", "StatusBarControl", doc11)
+check("status bar running means busy", read_state(doc11).busy)
+
+doc12 = node("Cline", "DocumentControl")
+combo = node("Agent is working... submit to queue another message",
+             "ComboBoxControl", doc12, rect=(10, 858, 1134, 900))
+node("Thinking level", "ComboBoxControl", doc12, rect=(900, 999, 974, 1020))
+check("desktop-app composer is the wide bottom combobox",
+      find_prompt(list(doc12.walk())) is combo)
+
+# --- 3b. goal and context detection --------------------------------------------
+from cline_auto_continue import (CONTEXT_PHRASES, goal_decision,           # noqa: E402
+                                 last_assistant_text, refine_state)
+
+doc13, _ = composer_tree()
+node("GOAL REACHED — applied 667 of 667 confirmed", "TextControl", doc13)
+check("goal marker detected in transcript", read_state(doc13, "GOAL REACHED").goal_done)
+check("no goal marker without one", not read_state(doc13).goal_done)
+
+doc14, _ = composer_tree()
+node("API error: prompt is too long for this model", "TextControl", doc14)
+check("context-full phrase detected", read_state(doc14).context_phrase is not None)
+doc15, _ = composer_tree()
+node("We discussed the context window design", "TextControl", doc15)
+check("prose about context does not trigger", read_state(doc15).context_phrase is None)
+
+check("goal decision: stop on marker",
+      goal_decision("x", True, 3, 30) == "stop_done")
+check("goal decision: stop at cap",
+      goal_decision("x", False, 30, 30) == "stop_cap")
+check("goal decision: continue",
+      goal_decision("x", False, 4, 30) == "continue")
+check("goal decision: no goal = continue", goal_decision("", False, 99, 2) == "continue")
+
+check("refine scopes signals to the last assistant message",
+      refine_state(read_state(doc14), "all quiet, nothing pending").limit_phrase is None)
+st_ref = refine_state(read_state(doc14), "API error: prompt is too long for this model")
+check("refine keeps a real context error in the tail",
+      st_ref.context_phrase is not None)
+st_goal = node("Cline", "DocumentControl")
+node("Earlier someone quoted: GOAL REACHED", st_goal)
+node("task finished, no marker here", st_goal)
+check("refine ignores quoted markers from older turns",
+      not refine_state(read_state(st_goal),
+                       "task finished, no marker here", "GOAL REACHED").goal_done)
+
+# --- 5. decide_action ----------------------------------------------------------
+cfg = dict(DEFAULT_CONFIG)
+
+state = read_state(approval_tree()[0])
+check("approval approved when auto_approve on",
+      decide_action(state, {**cfg, "auto_approve": True})[0] == "approve")
+check("approval observed when auto_approve off",
+      decide_action(state, cfg)[0] == "observe")
+
+state = read_state(doc4)
+check("resume clicked when auto_resume on",
+      decide_action(state, cfg)[0] == "resume")
+check("resume observed when auto_resume off",
+      decide_action(state, {**cfg, "auto_resume": False})[0] == "observe")
+
+state = read_state(doc3)
+check("retry clicked when auto_retry on", decide_action(state, cfg)[0] == "retry")
+check("retry beats limit notice", decide_action(state, cfg)[0] == "retry")
+
+doc6, box6 = composer_tree()
+state6 = read_state(doc6)
+check("idle observed when auto_continue off", decide_action(state6, cfg)[0] == "observe")
+check("idle sends when auto_continue on",
+      decide_action(state6, {**cfg, "auto_continue": True})[0] == "send")
+
+doc7, _ = composer_tree()
+node("Stop", "ButtonControl", doc7)
+check("busy turn never interrupted",
+      decide_action(read_state(doc7), {**cfg, "auto_continue": True})[0] == "observe")
+
+state8 = read_state(doc4)
+state8.limit_phrase, state8.limit_reset = "Usage limit reached", NOW
+check("resume beats limit", decide_action(state8, cfg)[0] == "resume")
+
+doc9, _ = composer_tree()
+node("Usage limit reached. Resets at 2:40 PM", "TextControl", doc9)
+state9 = read_state(doc9)
+check("limit waits when nothing else pending",
+      decide_action(state9, cfg)[0] == "wait_limit")
+check("limit reset parsed from the notice",
+      state9.limit_reset == dt.datetime(2026, 12, 9, 14, 40), state9.limit_reset)
+
+phrase, _ = detect_limit_notice(["Cline asked about the usage limit policy"], now=NOW)
+check("ordinary mention of 'limit' does not trigger", phrase is None, phrase)
+
+# --- 6. dry run ---------------------------------------------------------------
+class FakeWorker:
+    def __init__(self, cfg):
+        import threading
+        self.cfg = cfg
+        self.stop_event = threading.Event()
+        self.hwnd = 0
+        self.lines = []
+
+    def log(self, message, level="info"):
+        self.lines.append(message)
+
+
+from cline_auto_continue import ClineUI                                    # noqa: E402
+
+fake = FakeWorker({**cfg, "dry_run": True})
+ui = ClineUI(fake)
+bare = node("Approve", "ButtonControl")               # control=None: real click impossible
+check("dry-run click reports and does not touch the control",
+      ui.click(bare) is True and any("would click" in l for l in fake.lines),
+      fake.lines)
+check("dry-run send reports and does not touch the control",
+      ui.send(bare, "please continue") is True
+      and any("would type" in l and "please continue" in l for l in fake.lines),
+      fake.lines)
+fake_real = FakeWorker({**cfg, "dry_run": False})
+ui_real = ClineUI(fake_real)
+try:
+    ui_real.click(bare)
+    check("real click without a control raises", False)
+except Exception:
+    check("real click without a control raises", True)
+
+print()
+if FAILURES:
+    print(f"{len(FAILURES)} test(s) FAILED")
+    raise SystemExit(1)
+print("all tests passed")
+
