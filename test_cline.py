@@ -422,6 +422,67 @@ check("long run preset does not overwrite goal or checkpoint", not any(k in pres
 check("quota recovery explicit per provider", preset["freeinference_daily_reset"] and not long_run_options(False)["freeinference_daily_reset"])
 check("RAM warning adjusted", preset["minimum_free_ram_mib"] == 1400)
 
+
+# Focus regression: the desktop composer is often a ComboBox containing an Edit.
+from cline_auto_continue import focused_composer_control, BeforeWriteDeferred
+class FocusControl:
+    def __init__(self, identity, kind="EditControl", parent=None, focused=True):
+        self.identity, self.ControlTypeName, self.parent = identity, kind, parent
+        self.HasKeyboardFocus = focused
+    def GetRuntimeId(self):
+        return self.identity
+    def GetParentControl(self):
+        return self.parent
+
+combo = FocusControl([1], "ComboBoxControl", focused=False)
+child = FocusControl([2], parent=combo)
+check("focused editable child accepted", focused_composer_control(combo, child) is child)
+check("unrelated edit rejected", focused_composer_control(combo, FocusControl([3])) is None)
+check("noneditable descendant rejected", focused_composer_control(combo, FocusControl([3], "ButtonControl", combo)) is None)
+check("unfocused child rejected", focused_composer_control(combo, FocusControl([2], parent=combo, focused=False)) is None)
+check("missing runtime ID rejected", focused_composer_control(FocusControl([]), child) is None)
+check("direct focus accepted", focused_composer_control(child, child) is child)
+
+# Exercise the worker's actual bounded before-write recovery and uncertainty path.
+class SendFixture:
+    def __init__(self, failure):
+        self.doc, self.prompt = composer_tree()
+        self.failure = failure
+        self.attempts = 0
+    def snapshot(self):
+        return self.doc
+    def webview_root(self, root):
+        return root
+    def send(self, prompt, message):
+        self.attempts += 1
+        if self.failure:
+            raise self.failure("synthetic send failure")
+
+w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False})
+w.state, w.claim = w.MONITORING, object()
+w.ui = SendFixture(BeforeWriteDeferred)
+with patch.object(w, "_stop_watching", side_effect=lambda: setattr(w,"state",w.IDLE)):
+    w._send_message()
+    check("pre-write failure clears pending and remains monitoring", not w.pending_send and w.state == w.MONITORING and w.goal_sends == 0)
+    w._send_message()
+    check("focus retry cooldown enforced", w.ui.attempts == 1)
+    w.focus_retry_at = 0
+    w._send_message()
+    w.focus_retry_at = 0
+    w._send_message()
+    check("third pre-write failure stops without sending", w.state == w.IDLE and w.ui.attempts == 3 and w.goal_sends == 0)
+w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False})
+w.state, w.claim = w.MONITORING, object()
+w.ui = SendFixture(RuntimeError)
+with patch.object(w, "_stop_watching", side_effect=lambda: setattr(w,"state",w.IDLE)):
+    w._send_message()
+check("uncertain write still stops without replay", w.pending_send and w.state == w.IDLE and w.goal_sends == 0)
+w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False})
+w.state, w.claim = w.MONITORING, object()
+w.ui = SendFixture(None)
+w.focus_deferrals = 2
+check("successful send resets focus retries", w._send_message() and w.focus_deferrals == 0 and w.goal_sends == 1)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} test(s) FAILED")

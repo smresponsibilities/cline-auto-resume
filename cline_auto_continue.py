@@ -709,6 +709,29 @@ def read_uia_tree(win):
     return root
 
 
+class BeforeWriteDeferred(RuntimeError):
+    """No text or Enter was attempted; a bounded retry is safe."""
+
+
+def focused_composer_control(composer, focused):
+    """Accept the composer itself or its focused editable child, never a sibling."""
+    try:
+        target = tuple(composer.GetRuntimeId() or ())
+        if not target or focused is None or not focused.HasKeyboardFocus:
+            return None
+        current = focused
+        for depth in range(16):
+            if current is None:
+                return None
+            identity = tuple(current.GetRuntimeId() or ())
+            if identity == target:
+                return focused if depth == 0 or focused.ControlTypeName == "EditControl" else None
+            current = current.GetParentControl()
+    except Exception:
+        return None
+    return None
+
+
 class ClineUI:
     """Reads the VS Code window's accessibility tree into Nodes and acts on them.
     All calls happen on the worker thread (its own COM apartment)."""
@@ -831,48 +854,97 @@ class ClineUI:
         self.worker.guard.mark_own_input()
         node.control.Click(simulateMove=False)
 
+    def _focused_editor(self, prompt):
+        import uiautomation as auto
+        if user32.GetForegroundWindow() != self.worker.hwnd:
+            return None
+        return focused_composer_control(prompt.control, auto.GetFocusedControl())
+
+    def _check_send_allowed(self):
+        w = self.worker
+        if (not w.claim or w.state != w.MONITORING or w._stop_event.is_set() or
+                not w.cmds.empty() or (w.run_deadline is not None and time.monotonic() >= w.run_deadline)):
+            raise BeforeWriteDeferred("Watcher stopped or command pending")
+
     def send(self, prompt, text):
-        """Type the message into the chat input and press Enter."""
+        """Focus a verified composer or its editable child; never replay uncertain writes."""
         if self.worker.cfg.get("dry_run"):
             self.clicks += 1
             self.worker.log("DRY-RUN: would type %d characters into the composer and press "
                             "Enter (typed nothing)" % len(text))
             return True
         import uiautomation as auto
+        self._check_send_allowed()
         if self.worker.guard.user_busy():
-            raise RuntimeError("Someone is using the mouse; message was not sent")
-        self.worker._focus_window(self.worker.hwnd)
-        self.click(prompt)
-        time.sleep(0.15)
-        if user32.GetForegroundWindow() != self.worker.hwnd or not prompt.control.HasKeyboardFocus:
-            raise RuntimeError("Composer focus could not be verified")
-        if self._value(prompt) != "":
-            raise RuntimeError("Composer has an existing draft or cannot be read")
+            raise BeforeWriteDeferred("User input active")
+        if self._value(prompt) not in ("", None):
+            raise RuntimeError("Composer has an existing draft")
+        try:
+            self.worker._focus_window(self.worker.hwnd)
+            self.click(prompt)
+        except RuntimeError as exc:
+            raise BeforeWriteDeferred(str(exc)) from exc
+        # WebView2 can focus a child EditControl rather than its ComboBox wrapper.
+        # Poll briefly, then try UIA SetFocus once; never send to an unrelated element.
+        editor = None
+        for attempt in range(2):
+            if attempt:
+                self._check_send_allowed()
+                if user32.GetForegroundWindow() != self.worker.hwnd:
+                    break
+                try:
+                    prompt.control.SetFocus()
+                except Exception:
+                    pass
+            for _ in range(6):
+                self._check_send_allowed()
+                try:
+                    editor = self._focused_editor(prompt)
+                except Exception:
+                    editor = None
+                if editor is not None:
+                    break
+                time.sleep(0.15)
+            if editor is not None:
+                break
+        if editor is None:
+            raise BeforeWriteDeferred("Composer focus not verified; no text written")
+        from types import SimpleNamespace
+        field = SimpleNamespace(control=editor)
+        if self._value(field) != "" or self._value(prompt) not in ("", None):
+            raise RuntimeError("Composer contains a draft or value is unreadable")
+        self._check_send_allowed()
+        current = self._focused_editor(prompt)
+        if current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId()):
+            raise BeforeWriteDeferred("Focus changed before text write")
+        # From here on any failure is uncertain: do not auto-retry or erase a draft.
         wrote_value = False
         try:
-            pattern = prompt.control.GetValuePattern()
-            if pattern and not pattern.IsReadOnly:
+            pattern = editor.GetValuePattern()
+            writable = pattern is not None and not pattern.IsReadOnly
+        except Exception:
+            writable = False
+        if writable:
+            try:
                 pattern.SetValue(text)
                 wrote_value = True
                 self.worker.guard.mark_own_input()
-        except Exception:
-            if self._value(prompt):
-                raise RuntimeError("Text write outcome is uncertain; leaving it untouched")
+            except Exception as exc:
+                raise RuntimeError("Text write outcome uncertain; inspect the draft") from exc
         if not wrote_value:
-            # Paste beats typing: newlines and UIA-special characters survive,
-            # and one shortcut cannot be interrupted mid-chunk like 32-char
-            # SendKeys batches could.
             if not set_clipboard_text(text):
-                raise RuntimeError("Could not type or paste the message")
+                raise RuntimeError("Could not paste the message")
             self.worker.guard.mark_own_input()
             auto.SendKeys("^v", interval=0.01, waitTime=0.05)
-        if self._value(prompt) != text.strip():
+        if self._value(field) != text.strip():
             raise RuntimeError("Composer holds a different draft; not pressing Enter")
-        if (self.worker._stop_event.is_set() or not self.worker.cmds.empty() or
-                (self.worker.run_deadline is not None and time.monotonic() >= self.worker.run_deadline) or
-                user32.GetForegroundWindow() != self.worker.hwnd or not prompt.control.HasKeyboardFocus):
+        w = self.worker
+        current = self._focused_editor(prompt)
+        if (w._stop_event.is_set() or not w.cmds.empty() or not w.claim or
+                (w.run_deadline is not None and time.monotonic() >= w.run_deadline) or
+                current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId())):
             raise RuntimeError("Composer focus or ownership changed; draft left unsent")
-        self.worker.guard.mark_own_input()
+        w.guard.mark_own_input()
         auto.SendKeys("{Enter}", waitTime=0.2)
 
     @staticmethod
@@ -1002,6 +1074,8 @@ class MonitorWorker(threading.Thread):
         self.pending_tail = ""
         self.pending_since = None
         self.goal_acknowledged = False
+        self.focus_deferrals = 0
+        self.focus_retry_at = 0.0
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -1051,6 +1125,7 @@ class MonitorWorker(threading.Thread):
             release_claim(self.claim)
             self.claim = None
         keep_awake(False)
+        self.emit("status", dict(action="stopped", busy=False, limit=None, reset=None))
 
     def _process_commands(self):
         while True:
@@ -1105,6 +1180,8 @@ class MonitorWorker(threading.Thread):
         self.pending_tail = ""
         self.pending_since = None
         self.goal_acknowledged = False
+        self.focus_deferrals = 0
+        self.focus_retry_at = 0.0
         self.next_scan = 0.0
         self.idle_since = self.reset_at = self.limit_seen_at = None
         self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
@@ -1271,7 +1348,7 @@ class MonitorWorker(threading.Thread):
         if self.idle_since is None:
             self.idle_since = now
         quiet_s = self.cfg.get("idle_quiet_s", 180)
-        if now - self.idle_since >= quiet_s:
+        if now >= self.focus_retry_at and now - self.idle_since >= quiet_s:
             self.log(f"Task idle for {quiet_s} s; sending the continue message.")
             self._send_message()
 
@@ -1301,6 +1378,8 @@ class MonitorWorker(threading.Thread):
         self._send_message()
 
     def _send_message(self):
+        if time.monotonic() < self.focus_retry_at:
+            return False
         try:
             root = self.ui.snapshot()
             doc = self.ui.webview_root(root)
@@ -1322,6 +1401,8 @@ class MonitorWorker(threading.Thread):
                 self.pending_since = time.monotonic()
                 self.pending_send = True
             self.ui.send(state.prompt, message)
+            self.focus_deferrals = 0
+            self.focus_retry_at = 0.0
             self.goal_sent = True
             self.goal_sends += 1
             self.idle_since = None
@@ -1329,6 +1410,18 @@ class MonitorWorker(threading.Thread):
             self.emit("status", dict(action="sent", busy=False, limit=None, reset=None))
             self.log("Message sent (%d under the current goal)." % self.goal_sends)
             return True
+        except BeforeWriteDeferred as exc:
+            self.pending_send = False
+            self.pending_since = None
+            self.focus_deferrals += 1
+            self.focus_retry_at = time.monotonic() + 15
+            self.log("Send deferred before writing (%d/3): %s" % (self.focus_deferrals, exc), "warn")
+            if self.focus_deferrals >= 3:
+                self.log("Focus retry cap reached; select the intended chat and restart.", "warn")
+                self._stop_watching()
+            else:
+                self.emit("status", dict(action="focus_retry", busy=False, limit=None, reset=None))
+            return False
         except RuntimeError as exc:
             self.log(f"Send failed: {exc}", "warn")
         except Exception as exc:
@@ -1336,6 +1429,7 @@ class MonitorWorker(threading.Thread):
         if self.pending_send:
             self.log("Send outcome uncertain; inspect the composer/session before restarting.", "warn")
             self._stop_watching()
+            self.emit("status", dict(action="send_uncertain", busy=False, limit=None, reset=None))
         return False
 
     def _handover(self, state):
@@ -1731,6 +1825,9 @@ class App(tk.Tk):
             "wait_limit": "Limit hit — waiting for the reset.",
             "send": "Task idle — will send the continue message.",
             "sent": "Message sent — watching for the next state.",
+            "focus_retry": "Focus not verified; no text sent. Retrying within limit.",
+            "stopped": "IDLE — watcher stopped.",
+            "send_uncertain": "STOPPED — inspect composer before restarting.",
             "goal_done": "GOAL REACHED — stopped watching.",
         }.get(action, "Watching…")
         if info.get("limit"):
