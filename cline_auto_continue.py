@@ -45,6 +45,7 @@ import time
 import tkinter as tk
 from dataclasses import dataclass, field
 from tkinter import ttk, messagebox, simpledialog
+from resource_monitor import ResourceMonitor
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "cline_auto_continue_config.json")
@@ -62,6 +63,9 @@ DEFAULT_CONFIG = {
     "api_retry_wait_s": 30,
     "max_retries": 6,
     "max_run_minutes": 360,
+    "monitor_chrome": True,
+    "resource_interval_s": 30,
+    "minimum_free_ram_mib": 1200,
     "max_unknown_limit_minutes": 30,
     "send_ack_timeout_s": 120,
     "freeinference_daily_reset": False,
@@ -1423,11 +1427,16 @@ class App(tk.Tk):
         self.cfg = cfg
         self.title("Cline Auto-Resume")
         self.configure(bg=DARK_BG)
-        self.geometry("480x660")
+        self.geometry("520x740")
         self.worker = MonitorWorker(queue.Queue(), cfg)
         self.windows = []
         self._build()
         self.worker.start()
+        self.resources = None
+        if cfg.get("monitor_chrome", True):
+            self.resources = ResourceMonitor(self.worker.emit, cfg.get("resource_interval_s", 30),
+                                             cfg.get("minimum_free_ram_mib", 1200))
+            self.resources.start()
         self.after(200, self._poll)
 
     def _build(self):
@@ -1445,6 +1454,10 @@ class App(tk.Tk):
         tk.Label(self, textvariable=self.status_var, bg=DARK_BG, fg=ACCENT,
                  wraplength=390, justify="left").pack(fill="x", **pad)
 
+        self.resource_var = tk.StringVar(value="Chrome/RAM: awaiting sample" if self.cfg.get("monitor_chrome", True) else "Chrome/RAM monitoring disabled")
+        self.resource_label = tk.Label(self, textvariable=self.resource_var, bg=DARK_BG, fg=DARK_FG,
+                                       wraplength=470, justify="left")
+        self.resource_label.pack(fill="x", **pad)
         self.clock_var = tk.StringVar(value="")
         tk.Label(self, textvariable=self.clock_var, bg=DARK_BG, fg=DARK_FG,
                  font=("Segoe UI", 22, "bold")).pack(pady=6)
@@ -1555,6 +1568,12 @@ class App(tk.Tk):
                         self.window_box.current(0)
                 elif kind == "status":
                     self._show_status(data)
+                elif kind == "resources":
+                    text, low = data
+                    self.resource_var.set(text)
+                    self.resource_label.configure(fg="#ffb86c" if low else DARK_FG)
+                elif kind == "resource_warning":
+                    self.worker.log(data, "warn")
         except queue.Empty:
             pass
         # the selected combobox row drives which window the worker watches
@@ -1588,6 +1607,8 @@ class App(tk.Tk):
             self.clock_var.set("")
 
     def on_close(self):
+        if self.resources is not None:
+            self.resources.shutdown()
         self.worker.shutdown()
         self.worker.join(timeout=2)
         save_config(self.cfg)
