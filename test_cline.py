@@ -412,6 +412,16 @@ check("Cline helper excluded", host_window_label("cline-app.exe", "bot.cline.app
 check("tiny window excluded", host_window_label("cline-app.exe", "Tauri Window", "", (0,0,10,10)) is None)
 check("VS Code correctly labeled", host_window_label("code.exe", "Chrome_WidgetWin_1", "project", bounds) == "VS Code — project")
 
+from cline_auto_continue import long_run_options
+preset = long_run_options(True)
+check("long run preset runtime and send budget", preset["max_run_minutes"] == 900 and preset["goal_max_sends"] == 500)
+check("long run preset quick continuation", preset["idle_quiet_s"] == 30 and preset["scan_interval_s"] == 10)
+check("long run preset bounded recoveries", preset["max_retries"] == 3 and preset["max_handovers"] == 10)
+check("long run preset requires live opt in", preset["dry_run"] and not preset["auto_approve"] and not preset["auto_handover"] and not preset["auto_model_switch"])
+check("long run preset does not overwrite goal or checkpoint", not any(k in preset for k in ("goal","message","handover_checkpoint_path","model_fallback_labels")))
+check("quota recovery explicit per provider", preset["freeinference_daily_reset"] and not long_run_options(False)["freeinference_daily_reset"])
+check("RAM warning adjusted", preset["minimum_free_ram_mib"] == 1400)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} test(s) FAILED")

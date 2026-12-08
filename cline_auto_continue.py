@@ -98,6 +98,23 @@ DEFAULT_CONFIG = {
     "foreign_input_quiet_s": 10,
 }
 
+# Explicit opt-in; existing installations retain their saved preferences.
+LONG_RUN_PRESET = {
+    "max_run_minutes": 900, "goal_max_sends": 500,
+    "idle_quiet_s": 30, "scan_interval_s": 10,
+    "max_handovers": 10, "handover_max_wait_s": 300, "new_session_wait_s": 30,
+    "auto_continue": True, "auto_resume": True, "auto_retry": True,
+    "auto_approve": False, "dry_run": True, "keep_awake": True,
+    "max_retries": 3, "api_retry_wait_s": 30, "send_ack_timeout_s": 120,
+    "monitor_chrome": True, "resource_interval_s": 30, "minimum_free_ram_mib": 1400,
+    "auto_handover": False, "auto_model_switch": False,
+}
+
+
+def long_run_options(freeinference):
+    return {**LONG_RUN_PRESET, "freeinference_daily_reset": bool(freeinference)}
+
+
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
@@ -1088,13 +1105,18 @@ class MonitorWorker(threading.Thread):
         self.pending_tail = ""
         self.pending_since = None
         self.goal_acknowledged = False
+        self.next_scan = 0.0
+        self.idle_since = self.reset_at = self.limit_seen_at = None
         self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
+        self.log("Run settings: %d min, idle %ds, scan %ds, max %d sends; dry run %s." % (
+            self.cfg["max_run_minutes"], self.cfg["idle_quiet_s"], self.cfg["scan_interval_s"],
+            self.cfg["goal_max_sends"], "ON" if self.cfg["dry_run"] else "OFF"))
         if self.cfg.get("keep_awake", True):
             keep_awake(True)
         delay = self.cfg.get("start_delay_s", 0)
         if delay <= 0:
             self.state = self.MONITORING
-            self.log(f"Watching the Cline panel in VS Code (hwnd={self.hwnd}).")
+            self.log(f"Watching the selected Cline host (hwnd={self.hwnd}).")
         else:
             self.state = self.STARTING
             self.start_deadline = time.monotonic() + delay
@@ -1131,7 +1153,7 @@ class MonitorWorker(threading.Thread):
     def _tick(self):
         if self.state == self.STARTING and time.monotonic() >= self.start_deadline:
             self.state = self.MONITORING
-            self.log(f"Watching the Cline panel in VS Code (hwnd={self.hwnd}).")
+            self.log(f"Watching the selected Cline host (hwnd={self.hwnd}).")
         if self.state != self.MONITORING or self.hwnd is None:
             return
         if self.run_deadline is not None and time.monotonic() >= self.run_deadline:
@@ -1452,7 +1474,7 @@ class App(tk.Tk):
         self.cfg = cfg
         self.title("Cline Auto-Resume")
         self.configure(bg=DARK_BG)
-        self.geometry("560x780")
+        self.geometry("590x830")
         self.minsize(490, 650)
         self.worker = MonitorWorker(queue.Queue(), cfg)
         self.windows = []
@@ -1529,8 +1551,16 @@ class App(tk.Tk):
         tk.Entry(self, textvariable=self.goal_var, bg="#2b2d31", fg=DARK_FG,
                  insertbackground=DARK_FG).pack(fill="x", padx=10)
         self.goal_var.trace_add("write", lambda *_: self._save_options())
-        tk.Button(self, text="Night limit / model fallback settings", bg="#2b2d31", fg=DARK_FG,
-                  command=self._night_settings).pack(fill="x", padx=10, pady=4)
+        settings = tk.Frame(self, bg=DARK_BG)
+        settings.pack(fill="x", padx=10, pady=4)
+        tk.Button(settings, text="15-hour preset", bg="#235543", fg="white",
+                  command=self._long_run_preset).pack(side="left", fill="x", expand=True, padx=(0,4))
+        tk.Button(settings, text="Night / model settings", bg="#2b2d31", fg=DARK_FG,
+                  command=self._night_settings).pack(side="left", fill="x", expand=True)
+        self.run_settings_var = tk.StringVar()
+        tk.Label(self, textvariable=self.run_settings_var, bg=DARK_BG, fg=DARK_FG,
+                 wraplength=540, justify="left").pack(fill="x", padx=10)
+        self._show_run_settings()
 
         tk.Label(self, text="Message to send:", bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
         self.message_box = tk.Text(self, height=3, bg="#2b2d31", fg=DARK_FG,
@@ -1543,6 +1573,40 @@ class App(tk.Tk):
         self.log_box = tk.Listbox(self, bg="#151619", fg=DARK_FG, height=8)
         self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+    def _show_run_settings(self):
+        self.run_settings_var.set("Runtime: %d min | Idle: %ds | Scan: %ds | Sends: %d | RAM warning: %d MiB" % (
+            self.cfg["max_run_minutes"], self.cfg["idle_quiet_s"], self.cfg["scan_interval_s"],
+            self.cfg["goal_max_sends"], self.cfg["minimum_free_ram_mib"]))
+
+    def _apply_run_options(self, payload):
+        # Apply the preset to existing saved configs and visible controls, not only defaults.
+        self.cfg.update(payload)
+        for key, var in self.option_vars.items():
+            if key in payload:
+                var.set(payload[key])
+        self._sync_option_labels()
+        self._show_run_settings()
+        self.worker.command("config", payload.copy())
+        save_config(self.cfg)
+        if any(key in payload for key in ("monitor_chrome", "resource_interval_s", "minimum_free_ram_mib")):
+            if self.resources is not None:
+                self.resources.shutdown()
+            self.resources = None
+            if self.cfg["monitor_chrome"]:
+                self.resources = ResourceMonitor(self.worker.emit, self.cfg["resource_interval_s"],
+                                                 self.cfg["minimum_free_ram_mib"])
+                self.resources.start()
+
+    def _long_run_preset(self):
+        if self.worker.state != self.worker.IDLE:
+            messagebox.showwarning("Stop first", "Stop watching before applying a preset.", parent=self)
+            return
+        if not messagebox.askyesno("15-hour preset", "Apply 900-minute runtime, 500 sends, 30-second idle delay, 10-second scans and 1400 MiB RAM warning? Dry run will be ON. Auto-approve, model fallback and context handover will be OFF until explicitly tested. Your goal, message and checkpoint path are preserved; edit any old deadline in the chat yourself.", parent=self):
+            return
+        free = messagebox.askyesno("FreeInference", "Is the selected session using FreeInference? Enable its midnight UTC quota recovery?", parent=self)
+        self._apply_run_options(long_run_options(free))
+        self.status_var.set("15-hour preset saved. Test in dry run before enabling live actions.")
+
     def _night_settings(self):
         if self.worker.state != self.worker.IDLE:
             messagebox.showwarning("Stop first", "Stop watching before changing model and runtime settings.", parent=self)
@@ -1551,6 +1615,18 @@ class App(tk.Tk):
                                           initialvalue=self.cfg["max_run_minutes"], minvalue=1, maxvalue=1440)
         if minutes is None:
             return
+        timing = {}
+        for key, title, minimum, maximum in (
+                ("idle_quiet_s", "Idle seconds", 10, 3600),
+                ("scan_interval_s", "Scan seconds", 5, 120),
+                ("goal_max_sends", "Maximum continuation sends", 1, 1000),
+                ("max_retries", "Retries before stopping or switching model", 1, 20),
+                ("max_handovers", "Maximum context handovers", 1, 30)):
+            value = simpledialog.askinteger(title, title, parent=self, initialvalue=self.cfg[key],
+                                            minvalue=minimum, maxvalue=maximum)
+            if value is None:
+                return
+            timing[key] = value
         labels = simpledialog.askstring("Model fallback", "Exact UIA picker labels, comma separated (current model first). Leave empty to disable:",
                                         initialvalue=", ".join(self.cfg["model_fallback_labels"]), parent=self)
         if labels is None:
@@ -1566,12 +1642,16 @@ class App(tk.Tk):
                                             initialvalue=self.cfg["handover_checkpoint_path"], parent=self)
         if checkpoint is None:
             return
-        payload = {"handover_checkpoint_path": checkpoint.strip(),
+        checkpoint = checkpoint.strip()
+        if checkpoint and not read_checkpoint(checkpoint):
+            messagebox.showerror("Checkpoint unavailable", "Select an existing, nonempty UTF-8 sanitized checkpoint (at most 24,000 bytes). No changes were saved.", parent=self)
+            return
+        payload = {**timing, "handover_checkpoint_path": checkpoint,
                    "max_run_minutes": minutes, "model_fallback_labels": models,
                    "auto_model_switch": enable, "freeinference_daily_reset": free}
-        self.cfg.update(payload)
-        self.worker.command("config", payload)
-        save_config(self.cfg)
+        if not checkpoint:
+            payload["auto_handover"] = False
+        self._apply_run_options(payload)
 
     def _sync_option_labels(self):
         for key, button in self.option_buttons.items():
@@ -1583,6 +1663,9 @@ class App(tk.Tk):
             self.status_var.set("Select a real Cline host and refresh if needed.")
             return
         if self.worker.state != self.worker.IDLE:
+            return
+        if self.option_vars["auto_handover"].get() and not read_checkpoint(self.cfg["handover_checkpoint_path"]):
+            self.status_var.set("Handover requires an existing sanitized checkpoint. Configure it or disable handover.")
             return
         self._save_options()
         self.worker.command("select_window", self.windows[index][0])
