@@ -7,3 +7,5 @@ cline_auto_continue_config.json
 .agents/
 
 cline_campaign_budget.sqlite*
+
+cline_native_canary.sqlite*
