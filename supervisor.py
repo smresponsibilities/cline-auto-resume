@@ -4,7 +4,7 @@ import json
 import math
 import random
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 import os
 from pathlib import Path
 import subprocess
@@ -132,7 +132,7 @@ class PanelLaunchJournal:
         self.path = path
 
     def reserve(self, token):
-        with sqlite3.connect(self.path, timeout=1) as db:
+        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS panel_launch(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)")
             db.execute("BEGIN IMMEDIATE")
             return db.execute("INSERT OR IGNORE INTO panel_launch VALUES(1,?)", (token,)).rowcount == 1
@@ -142,7 +142,7 @@ class PanelLaunchJournal:
         # A missing/reused PID is not a recovery authorization.
         if child.poll() is None:
             return False
-        with sqlite3.connect(self.path, timeout=1) as db:
+        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             return db.execute("DELETE FROM panel_launch WHERE id=1 AND token=?", (token,)).rowcount == 1
 
 
