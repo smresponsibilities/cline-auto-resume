@@ -515,6 +515,18 @@ w._scan()
 check("missing UI reports observation without action", w.scan_missing_since is not None and w.ui.attempts == 0)
 check("test worker log isolated", w.log_path == _app.LOG_PATH and "test.log" in w.log_path)
 
+# Independent heartbeat guard (no native UI required).
+w = MonitorWorker(queue.Queue(), cfg)
+w.state = w.MONITORING
+w.last_heartbeat = 100
+check("healthy watcher not latched", not w.check_heartbeat(now=159))
+check("hung watcher latches at deadline", w.check_heartbeat(now=160) and w._stop_event.is_set())
+w.heartbeat()
+check("late native return does not rearm", w.check_heartbeat() and w.watchdog_latched)
+w = MonitorWorker(queue.Queue(), cfg)
+w.last_heartbeat = 0
+check("idle worker not flagged as active stall", not w.check_heartbeat(now=1000))
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} test(s) FAILED")

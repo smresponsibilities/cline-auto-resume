@@ -847,9 +847,13 @@ class ClineUI:
             raise RuntimeError("Someone is using the mouse; action deferred")
         self.worker._focus_window(self.worker.hwnd)
         if user32.GetForegroundWindow() != self.worker.hwnd:
-            raise RuntimeError("VS Code is not foreground")
+            raise RuntimeError("Selected Cline host is not foreground")
         if not node.visible or not node.control.IsEnabled or node.control.IsOffscreen:
             raise RuntimeError("Control is unavailable")
+        # Recheck after potentially blocking UIA property reads.
+        self._check_send_allowed()
+        if user32.GetForegroundWindow() != self.worker.hwnd:
+            raise BeforeWriteDeferred("Selected host lost foreground")
         self.clicks += 1
         self.worker.guard.mark_own_input()
         node.control.Click(simulateMove=False)
@@ -924,6 +928,7 @@ class ClineUI:
             writable = pattern is not None and not pattern.IsReadOnly
         except Exception:
             writable = False
+        self._check_send_allowed()
         if writable:
             try:
                 pattern.SetValue(text)
@@ -934,6 +939,7 @@ class ClineUI:
         if not wrote_value:
             if not set_clipboard_text(text):
                 raise RuntimeError("Could not paste the message")
+            self._check_send_allowed()
             self.worker.guard.mark_own_input()
             auto.SendKeys("^v", interval=0.01, waitTime=0.05)
         if self._value(field) != text.strip():
@@ -944,6 +950,8 @@ class ClineUI:
                 (w.run_deadline is not None and time.monotonic() >= w.run_deadline) or
                 current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId())):
             raise RuntimeError("Composer focus or ownership changed; draft left unsent")
+        if w._stop_event.is_set() or not w.cmds.empty():
+            raise RuntimeError("Stop requested; draft left unsent")
         w.guard.mark_own_input()
         auto.SendKeys("{Enter}", waitTime=0.2)
 
@@ -1080,6 +1088,8 @@ class MonitorWorker(threading.Thread):
         self.ack_warned = False
         self.scan_missing_since = None
         self.log_path = LOG_PATH
+        self.last_heartbeat = time.monotonic()
+        self.watchdog_latched = False
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -1087,6 +1097,21 @@ class MonitorWorker(threading.Thread):
 
     def shutdown(self):
         self._stop_event.set()
+
+    def heartbeat(self):
+        self.last_heartbeat = time.monotonic()
+
+    def check_heartbeat(self, now=None, timeout=60):
+        """Called outside the COM worker; a stalled call must not later send stale input."""
+        now = time.monotonic() if now is None else now
+        if self.watchdog_latched:
+            return True
+        if self.state not in (self.STARTING, self.MONITORING) or now - self.last_heartbeat < timeout:
+            return False
+        self.watchdog_latched = True
+        self._stop_event.set()
+        self.log("UI Automation worker heartbeat stalled; actions disabled. Inspect the chat before reopening the watcher.", "warn")
+        return True
 
     def emit(self, kind, data=None):
         self.out.put((kind, data))
@@ -1160,7 +1185,7 @@ class MonitorWorker(threading.Thread):
                 self._send_now()
 
     def _begin(self):
-        if self.state != self.IDLE:
+        if self._stop_event.is_set() or self.state != self.IDLE:
             return
         if not self.hwnd:
             wins = self._enum_windows()
@@ -1223,9 +1248,11 @@ class MonitorWorker(threading.Thread):
         with auto.UIAutomationInitializerInThread():
             auto.SetGlobalSearchTimeout(3)
             while not self._stop_event.is_set():
+                self.heartbeat()
                 try:
                     self._process_commands()
                     self._tick()
+                    self.heartbeat()
                 except Exception as exc:
                     self.log(f"Monitor error: {exc!r}", "bad")
                     time.sleep(2)
@@ -1510,6 +1537,7 @@ class MonitorWorker(threading.Thread):
                 self.ui.send(st.prompt, self.cfg.get("handover_request_text", ""))
                 deadline = time.monotonic() + self.cfg.get("handover_max_wait_s", 300)
                 while time.monotonic() < deadline and not cancelled():
+                    self.heartbeat()
                     if self._stop_event.wait(1) or cancelled():
                         break
                     doc = self.ui.webview_root(self.ui.snapshot())
@@ -1542,6 +1570,7 @@ class MonitorWorker(threading.Thread):
             fresh = None
             consecutive = 0
             while time.monotonic() < deadline and not cancelled():
+                self.heartbeat()
                 if self._stop_event.wait(0.5) or cancelled():
                     break
                 candidate = self.ui.webview_root(self.ui.snapshot())
@@ -1796,6 +1825,9 @@ class App(tk.Tk):
             button.configure(text=("ON  | " if self.option_vars[key].get() else "OFF | ") + self.option_labels[key])
 
     def _start_selected(self):
+        if self.worker.watchdog_latched:
+            self.status_var.set("Watcher stalled — close and reopen after inspecting the chat.")
+            return
         index = self.window_box.current()
         if not 0 <= index < len(self.windows):
             self.status_var.set("Select a real Cline host and refresh if needed.")
@@ -1857,6 +1889,8 @@ class App(tk.Tk):
                     self.worker.log(data, "warn")
         except queue.Empty:
             pass
+        if self.worker.check_heartbeat():
+            self.status_var.set("UI Automation stalled — actions disabled. Inspect chat, then reopen.")
         self.after(200, self._poll)
 
     def _show_status(self, info):
