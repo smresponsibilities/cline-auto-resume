@@ -12,9 +12,10 @@ function userText(message) {
   return '';
 }
 export class NativeJournal {
-  constructor(file) {
-    this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA busy_timeout=3000; CREATE TABLE IF NOT EXISTS native_attempt(session_hash TEXT PRIMARY KEY, operation_id TEXT NOT NULL, prompt_hash TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL)');
+  constructor(file, {readOnly=false}={}) {
+    this.db = new DatabaseSync(file,{readOnly});
+    this.db.exec('PRAGMA busy_timeout=3000');
+    if(!readOnly) this.db.exec('CREATE TABLE IF NOT EXISTS native_attempt(session_hash TEXT PRIMARY KEY, operation_id TEXT NOT NULL, prompt_hash TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL)');
   }
   reserve(session, operation, prompt) {
     // One canary per session, even after process crash; a fresh ID must not replay a prior send.
@@ -26,6 +27,9 @@ export class NativeJournal {
   }
   inspect(session) {
     return this.db.prepare('SELECT state, operation_id FROM native_attempt WHERE session_hash=?').get(hash(session));
+  }
+  evidence(session) {
+    return this.db.prepare('SELECT state, operation_id, prompt_hash FROM native_attempt WHERE session_hash=?').get(hash(session));
   }
   close() { this.db.close(); }
 }
@@ -59,4 +63,26 @@ export async function sendDisposableCanary({core,sessionId,journal,enabled=false
     onMetric({sessionHash:hash(sessionId).slice(0,12),state:'completed',events,elapsedMs:Math.max(0,now()-start)});
     return {completed:true,events};
   } finally { if(typeof unsubscribe==='function') unsubscribe(); }
+}
+
+// Read-only crash reconciliation. History evidence is NOT a fresh send acknowledgement.
+// In particular, this function cannot clear a pending intent or authorize another send.
+export async function inspectNativeEvidence({core,sessionId,journal}) {
+  if(!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) throw new Error('invalid session identity');
+  const row=journal.evidence(sessionId);
+  if(!row) return {state:'no_intent',evidence:'none'};
+  const before=await core.get(sessionId);
+  if(sessionIdentity(before)!==sessionId) throw new Error('session identity not verified');
+  const messages=await core.readMessages(sessionId);
+  const after=await core.get(sessionId);
+  if(sessionIdentity(after)!==sessionId || !Array.isArray(messages)) throw new Error('history unavailable');
+  const matches=messages.map((message,index)=>({message,index})).filter(({message})=>message?.role==='user' && hash(userText(message))===row.prompt_hash);
+  let evidence='not_observed';
+  if(matches.length>1) evidence='duplicate_prompt';
+  else if(matches.length===1) {
+    const next=messages[matches[0].index+1];
+    const text=next?.role==='assistant' ? userText({...next,role:'user'}).trim() : '';
+    evidence=text==='CANARY_OK' && idle(before) && idle(after) && matches[0].index+2===messages.length ? 'reply_observed' : 'prompt_observed';
+  }
+  return {state:row.state,evidence,sessionIdle:idle(before)&&idle(after)};
 }
