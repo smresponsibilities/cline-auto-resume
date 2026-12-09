@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test tools/native-canary.test.mjs
+      - run: node --test tools/native-canary.test.mjs tools/native-recovery-probe.test.mjs
       - run: python -m compileall -q cline_auto_continue.py test_cline.py tools
       - run: python test_cline.py
       - run: python -m unittest -v test_campaign_budget test_supervisor
