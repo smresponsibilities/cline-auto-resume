@@ -119,7 +119,8 @@ the composer placeholder, `dump` shows the new name and every pattern lives in
 one place (`APPROVE_NAMES`, `RETRY_NAMES`, `RESUME_NAMES`, `STOP_NAMES`,
 `PROMPT_PLACEHOLDERS`, `LIMIT_PHRASES`, `CONTEXT_PHRASES`).
 [docs/UIA-NOTES.md](docs/UIA-NOTES.md) records the control names observed in
-the current Cline desktop app.
+the current Cline desktop app. Operational reviews live in
+[docs/OPS-REPORT-20261209-15H.md](docs/OPS-REPORT-20261209-15H.md).
 
 ## Notes and limits
 

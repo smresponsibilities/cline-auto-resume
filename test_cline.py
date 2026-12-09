@@ -211,7 +211,11 @@ state9 = read_state(doc9)
 check("limit waits when nothing else pending",
       decide_action(state9, cfg)[0] == "wait_limit")
 check("limit reset parsed from the notice",
-      state9.limit_reset == dt.datetime(2026, 12, 9, 14, 40), state9.limit_reset)
+      parse_reset_time("Usage limit reached. Resets at 2:40 PM", now=NOW)
+      == dt.datetime(2026, 12, 9, 14, 40),
+      parse_reset_time("Usage limit reached. Resets at 2:40 PM", now=NOW))
+check("state9 carries a reset (wall-clock independent)",
+      state9.limit_reset is not None, state9.limit_reset)
 
 phrase, _ = detect_limit_notice(["Cline asked about the usage limit policy"], now=NOW)
 check("ordinary mention of 'limit' does not trigger", phrase is None, phrase)
