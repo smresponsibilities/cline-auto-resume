@@ -226,3 +226,23 @@ test('real subprocess exit after durable reservation leaves owner and intent blo
   finally{store.close();}
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
+
+test('disposable canary rejects terminal or alias-only SessionRecords',async()=>{
+ const j=new NativeJournal(':memory:');
+ try{
+  for(const record of [{id:'test',status:'idle'},{sessionId:'test',status:'completed'},{sessionId:'test',status:'pending'}]){
+   let writes=0;
+   const core={subscribe(){return ()=>{};},async get(){return record;},async readMessages(){return [];},async send(){writes++;}};
+   await assert.rejects(sendDisposableCanary({core,sessionId:'test',journal:j,enabled:true}));
+   assert.equal(writes,0);assert.equal(j.inspect('test'),undefined);
+  }
+ }finally{j.close();}
+});
+test('queued prompt event during preflight blocks disposable dispatch',async()=>{
+ const j=new NativeJournal(':memory:');let listener,writes=0;
+ try{
+  const core={subscribe(fn){listener=fn;return ()=>{};},async get(){return {sessionId:'test',status:'idle'};},async readMessages(){listener({type:'pending_prompts',payload:{sessionId:'test',prompts:[{id:'other'}]}});return [];},async send(){writes++;}};
+  await assert.rejects(sendDisposableCanary({core,sessionId:'test',journal:j,enabled:true}));
+  assert.equal(writes,0);assert.equal(j.inspect('test'),undefined);
+ }finally{j.close();}
+});
