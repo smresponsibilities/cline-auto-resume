@@ -60,10 +60,11 @@ export class NativeCampaignStore {
       this.db.prepare('UPDATE campaigns SET owner=?,last_time=? WHERE id=?').run(owner,now,r.id);
     });
   }
-  reserve({id,owner,sessionId,goal,operation,prompt,now}) {
+  reserve({id,owner,sessionId,goal,operation,prompt,expectedSends,now}) {
     requireText(operation,128);requireText(prompt,8192);
     return this.transaction(()=>{
       const r=this.row(id);this.check(r,owner,now);
+      if(!Number.isSafeInteger(expectedSends) || r.sends!==expectedSends)throw Error('preflight generation changed');
       if(r.session_hash!==hash(requireText(sessionId,200)) || r.goal_hash!==hash(requireText(goal))) throw Error('campaign identity changed');
       this.db.prepare("INSERT INTO operations(id,campaign,prompt_hash,state,reserved_at) VALUES(?,?,?,'pending',?)").run(operation,r.id,hash(prompt),now);
       this.db.prepare('UPDATE campaigns SET pending=?,sends=sends+1,last_time=? WHERE id=?').run(operation,now,r.id);
@@ -132,12 +133,15 @@ export async function inspectCampaignEvidence({transport,sessionId,store,id}) {
 // method; a real SDK compatibility canary and exclusive session control remain gates.
 export async function runFixtureTurn({transport,store,id,owner,sessionId,goal,clock=Date.now,inject=()=>{}}) {
   if(transport.kind!=='fixture' || typeof transport.send!=='function')throw Error('production native sending disabled');
+  const initial=store.inspect(id);
+  store.check(initial,owner,clock());
+  if(initial.session_hash!==hash(requireText(sessionId,200)) || initial.goal_hash!==hash(requireText(goal)))throw Error('campaign identity changed');
   const operation=randomUUID();
   const prompt='Work toward this goal: '+requireText(goal)+'\nContinue the task. Operation: '+operation;
   let interference=false,dispatching=false;
   const unsubscribe=transport.subscribe(sessionId,event=>{
     if(event?.payload?.sessionId!==sessionId)return;
-    if(!dispatching && (event.type==='pending_prompt_submitted' || (event.type==='pending_prompts' && event.payload.prompts?.length) || (event.type==='status' && event.payload.status!=='idle')))interference=true;
+    if(!dispatching && (event.type==='pending_prompt_submitted' || event.type==='ended' || (event.type==='pending_prompts' && event.payload.prompts?.length) || (event.type==='status' && event.payload.status!=='idle')))interference=true;
   });
   try {
     if(!idle(await transport.get(sessionId),sessionId))throw Error('session not idle');
@@ -146,7 +150,7 @@ export async function runFixtureTurn({transport,store,id,owner,sessionId,goal,cl
     const prefix=before.map(fingerprint);
     if(!idle(await transport.get(sessionId),sessionId) || interference)throw Error('session changed');
     inject('before_reserve');
-    store.reserve({id,owner,sessionId,goal,operation,prompt,now:clock()});
+    store.reserve({id,owner,sessionId,goal,operation,prompt,expectedSends:initial.sends,now:clock()});
     inject('after_reserve');
     if(interference)throw Error('session changed after reserve');
     store.assertDispatchable(id,owner,operation,clock());
@@ -155,7 +159,7 @@ export async function runFixtureTurn({transport,store,id,owner,sessionId,goal,cl
     inject('after_send');
     const after=await transport.readMessages(sessionId);
     if(!Array.isArray(after) || after.length<=prefix.length || !prefix.every((value,i)=>value===fingerprint(after[i])))throw Error('history changed');
-    if(after.slice(prefix.length).filter(m=>userText(m)===prompt).length!==1 || result?.finishReason!=='completed' || !idle(await transport.get(sessionId),sessionId))throw Error('outcome uncertain');
+    if(after.filter(m=>userText(m)===prompt).length!==1 || after.slice(prefix.length).filter(m=>userText(m)===prompt).length!==1 || result?.finishReason!=='completed' || !idle(await transport.get(sessionId),sessionId))throw Error('outcome uncertain');
     inject('before_ack');
     store.complete(id,owner,operation,clock());
     inject('after_ack');
