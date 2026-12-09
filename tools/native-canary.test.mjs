@@ -191,3 +191,38 @@ test('Hub adapter is read-only and cannot enter fixture controller',async()=>{
  assert.equal(store.inspect('night').sends,0);
  }finally{store.close();}
 });
+
+import { spawnSync } from 'node:child_process';
+test('native campaign refuses a stale preflight even after another turn completes',async()=>{
+ const store=new NativeCampaignStore(':memory:');const f=campaignFixture();
+ try{
+  prepare(store);
+  let resumeRead,readEntered;
+  const entered=new Promise(resolve=>{readEntered=resolve;});
+  const paused=new Promise(resolve=>{resumeRead=resolve;});
+  const delayed={...f.transport, async readMessages(){const before=await f.transport.readMessages();readEntered();await paused;return before;}};
+  const stale=runFixtureTurn(turnArgs(store,delayed));
+  await entered;
+  await runFixtureTurn(turnArgs(store,f.transport));
+  resumeRead();
+  await assert.rejects(stale,/preflight generation changed/);
+  assert.equal(f.writes,1);
+  assert.equal(store.inspect('night').pending,null);
+ }finally{store.close();}
+});
+test('real subprocess exit after durable reservation leaves owner and intent blocked',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'native-real-exit-'));const file=join(dir,'journal.sqlite');
+ try{
+  const script=`import {NativeCampaignStore} from ${JSON.stringify(new URL('./native-campaign.mjs',import.meta.url).href)};
+  const store=new NativeCampaignStore(process.argv[1]);
+  store.init({id:'night',sessionId:'session-1',goal:'fixture goal',deadline:10000,cap:2,now:100});
+  store.claim('night','owner-1',100);
+  store.reserve({id:'night',owner:'owner-1',sessionId:'session-1',goal:'fixture goal',operation:'crash-op',prompt:'synthetic',expectedSends:0,now:200});
+  process.exit(71);`;
+  const child=spawnSync(process.execPath,['--input-type=module','-e',script,file],{encoding:'utf8',timeout:15000});
+  assert.equal(child.status,71,child.stderr);
+  const store=new NativeCampaignStore(file);
+  try{assert.equal(store.inspect('night').pending,'crash-op');assert.equal(store.inspect('night').sends,1);assert.throws(()=>store.claim('night','new-owner',201));}
+  finally{store.close();}
+ }finally{rmSync(dir,{recursive:true,force:true});}
+});
