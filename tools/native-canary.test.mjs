@@ -77,3 +77,117 @@ test('journal read-only mode refuses writes',()=>{
   try{assert.equal(j.evidence('test').prompt_hash,hash('synthetic'));assert.throws(()=>j.complete('test','op'));}finally{j.close();}
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
+
+import { NativeCampaignStore, createReadOnlyHubTransport, inspectCampaignEvidence, runFixtureTurn } from './native-campaign.mjs';
+
+function campaignFixture(options={}) {
+ const messages=[{role:'assistant',content:'initial'}];
+ let writes=0, listener;
+ return {get writes(){return writes;},transport:{
+  kind:'fixture',
+  async get(sessionId){return {sessionId:options.wrong?'other':sessionId,status:options.busy?'running':'idle'};},
+  async readMessages(){return messages.map(m=>({...m}));},
+  subscribe(sessionId,fn){listener=fn;return ()=>{};},
+  async send({sessionId,prompt}){
+   writes++;
+   if(options.disconnect)throw Error('disconnect');
+   if(options.rewrite)messages[0].content='rewritten';
+   messages.push({role:'user',content:prompt},{role:'assistant',content:'done'});
+   if(options.duplicate)messages.push({role:'user',content:prompt});
+   listener({type:'ended',payload:{sessionId}});
+   return {finishReason:'completed',text:'done'};
+  }
+ }};
+}
+const campaign={id:'night',sessionId:'session-1',goal:'fixture goal',deadline:10000,cap:2,now:100};
+function prepare(store) {store.init(campaign);store.claim(campaign.id,'owner-1',100);}
+function turnArgs(store,transport,extra={}) {return {store,transport,id:campaign.id,owner:'owner-1',sessionId:campaign.sessionId,goal:campaign.goal,clock:()=>200,...extra};}
+
+test('campaign locks session and owner, original goal and limits',()=>{
+ const store=new NativeCampaignStore(':memory:');
+ try {
+  prepare(store);
+  assert.throws(()=>store.claim('night','owner-2',101));
+  assert.throws(()=>store.init({...campaign,goal:'changed'}));
+  assert.throws(()=>store.init({...campaign,deadline:20000}));
+  assert.throws(()=>store.init({...campaign,id:'different'}));
+  assert.throws(()=>store.release('night','owner-2'));
+  store.release('night','owner-1');
+  store.claim('night','owner-2',102);
+  assert.equal(store.inspect('night').sends,0);
+ }finally{store.close();}
+});
+test('campaign completion consumes durable count and enforces cap',async()=>{
+ const store=new NativeCampaignStore(':memory:');const f=campaignFixture();
+ try{
+  prepare(store);
+  const args=turnArgs(store,f.transport);
+  const first=await runFixtureTurn(args);
+  assert.equal(store.operation(first.operation).state,'completed');
+  await runFixtureTurn(args);
+  await assert.rejects(runFixtureTurn(args));
+  assert.equal(store.inspect('night').sends,2);
+  assert.equal(f.writes,2);
+ }finally{store.close();}
+});
+for(const boundary of ['before_reserve','after_reserve','after_send','before_ack','after_ack']){
+ test('campaign crash boundary '+boundary,async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'native-campaign-'));const file=join(dir,'journal.sqlite');
+  let store=new NativeCampaignStore(file);const f=campaignFixture();
+  try{
+   prepare(store);
+   await assert.rejects(runFixtureTurn(turnArgs(store,f.transport,{inject(stage){if(stage===boundary)throw Error('injected crash');}})));
+   store.close();store=new NativeCampaignStore(file);
+   const row=store.inspect('night');
+   assert.equal(row.sends,boundary==='before_reserve'?0:1);
+   assert.equal(!!row.pending,['after_reserve','after_send','before_ack'].includes(boundary));
+   assert.throws(()=>store.claim('night','owner-2',201));
+   const writes=f.writes;
+   if(row.pending){
+    const evidence=await inspectCampaignEvidence({transport:f.transport,sessionId:campaign.sessionId,store,id:'night'});
+    assert.equal(evidence.matches,boundary==='after_reserve'?0:1);
+    assert.throws(()=>store.release('night','owner-1'));
+    await assert.rejects(runFixtureTurn(turnArgs(store,f.transport)));
+    assert.equal(f.writes,writes);
+    assert.equal(store.inspect('night').pending,row.pending);
+   }
+  }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+ });
+}
+test('wrong session or busy before reservation never writes',async()=>{
+ const store=new NativeCampaignStore(':memory:');
+ try{prepare(store);for(const options of [{wrong:true},{busy:true}]){
+  const f=campaignFixture(options);await assert.rejects(runFixtureTurn(turnArgs(store,f.transport)));assert.equal(f.writes,0);
+ }assert.equal(store.inspect('night').sends,0);}finally{store.close();}
+});
+test('disconnect, history rewrite and duplicate remain ambiguous',async()=>{
+ for(const options of [{disconnect:true},{rewrite:true},{duplicate:true}]){
+  const store=new NativeCampaignStore(':memory:');const f=campaignFixture(options);
+  try{prepare(store);await assert.rejects(runFixtureTurn(turnArgs(store,f.transport)));assert.ok(store.inspect('night').pending);assert.equal(f.writes,1);}finally{store.close();}
+ }
+});
+test('durable operator stop and clock/deadline block new sends',async()=>{
+ const store=new NativeCampaignStore(':memory:');const f=campaignFixture();
+ try{prepare(store);
+ await assert.rejects(runFixtureTurn(turnArgs(store,f.transport,{clock:()=>99})));
+ await assert.rejects(runFixtureTurn(turnArgs(store,f.transport,{clock:()=>10000})));
+ store.stop('night');
+ await assert.rejects(runFixtureTurn(turnArgs(store,f.transport)));
+ assert.equal(f.writes,0);
+ }finally{store.close();}
+});
+test('stop after reservation prevents dispatch and preserves intent',async()=>{
+ const store=new NativeCampaignStore(':memory:');const f=campaignFixture();
+ try{prepare(store);
+ await assert.rejects(runFixtureTurn(turnArgs(store,f.transport,{inject(stage){if(stage==='after_reserve')store.stop('night');}})));
+ assert.equal(f.writes,0);assert.ok(store.inspect('night').pending);
+ }finally{store.close();}
+});
+test('Hub adapter is read-only and cannot enter fixture controller',async()=>{
+ const store=new NativeCampaignStore(':memory:');
+ try{prepare(store);const adapter=createReadOnlyHubTransport({send(){throw Error('must not call');}});
+ assert.equal(adapter.send,undefined);
+ await assert.rejects(runFixtureTurn(turnArgs(store,adapter)));
+ assert.equal(store.inspect('night').sends,0);
+ }finally{store.close();}
+});
