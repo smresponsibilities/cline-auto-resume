@@ -46,10 +46,12 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from tkinter import ttk, messagebox, simpledialog
 from resource_monitor import ResourceMonitor
+from campaign_budget import CampaignBudget, BudgetBlocked, campaign_key
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "cline_auto_continue_config.json")
 LOG_PATH = os.path.join(BASE_DIR, "cline_auto_continue.log")
+CAMPAIGN_PATH = os.path.join(BASE_DIR, "cline_campaign_budget.sqlite")
 
 DEFAULT_CONFIG = {
     "language": "en",
@@ -78,6 +80,7 @@ DEFAULT_CONFIG = {
     "goal": "",                   # keep the chat working toward this; empty = off
     "goal_done_marker": "GOAL REACHED",  # the agent ends its final message with this
     "goal_max_sends": 30,         # safety cap on continue messages per chat
+    "campaign_id": "",           # explicit opt-in durable budget across restarts
     "auto_handover": False,
     "handover_checkpoint_path": "",  # operator-approved sanitized progress file
     "max_handovers": 4,
@@ -302,15 +305,19 @@ def _mutex_name(hwnd):
     return "ClineAutoResume:%d" % hwnd
 
 
-def claim_window(hwnd):
-    """Take this window for this copy; None when another copy already watches it."""
-    handle = ctypes.windll.kernel32.CreateMutexW(None, True, _mutex_name(hwnd))
+def claim_named_mutex(name):
+    handle = ctypes.windll.kernel32.CreateMutexW(None, True, name)
     if not handle:
         return None
     if ctypes.windll.kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
         ctypes.windll.kernel32.CloseHandle(handle)
         return None
     return handle
+
+
+def claim_window(hwnd):
+    """Take this window for this copy; None when another copy already watches it."""
+    return claim_named_mutex(_mutex_name(hwnd))
 
 
 def release_claim(claim):
@@ -1090,6 +1097,9 @@ class MonitorWorker(threading.Thread):
         self.log_path = LOG_PATH
         self.last_heartbeat = time.monotonic()
         self.watchdog_latched = False
+        self.campaign = None
+        self.campaign_claim = None
+        self.campaign_pending = False
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -1150,9 +1160,7 @@ class MonitorWorker(threading.Thread):
         self.start_deadline = None
         self.reset_at = self.limit_seen_at = self.idle_since = None
         self.retry_count = 0
-        if self.claim:
-            release_claim(self.claim)
-            self.claim = None
+        self.release_claim()
         keep_awake(False)
         self.emit("status", dict(action="stopped", busy=False, limit=None, reset=None))
 
@@ -1178,6 +1186,9 @@ class MonitorWorker(threading.Thread):
                 self._stop_watching()
                 self.log("Stopped watching.")
             elif name == "config":
+                if self.state != self.IDLE and self.campaign is not None and (payload.get("campaign_id", self.cfg["campaign_id"]) != self.cfg["campaign_id"] or payload.get("dry_run", self.cfg["dry_run"]) != self.cfg["dry_run"]):
+                    self._stop_watching()
+                    self.log("Campaign/dry-run change stopped the watcher; restart explicitly.", "warn")
                 self.cfg.update(payload)
                 self.guard.quiet_s = self.cfg.get("foreign_input_quiet_s", 10)
                 self.next_scan = 0.0
@@ -1217,6 +1228,23 @@ class MonitorWorker(threading.Thread):
         self.next_scan = 0.0
         self.idle_since = self.reset_at = self.limit_seen_at = None
         self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
+        campaign_id = self.cfg.get("campaign_id", "").strip()
+        if campaign_id and not self.cfg.get("dry_run"):
+            try:
+                self.campaign_claim = claim_named_mutex("ClineAutoResumeCampaign:" + campaign_key(campaign_id))
+                if not self.campaign_claim:
+                    raise BudgetBlocked("Campaign already held by another watcher")
+                self.campaign = CampaignBudget(CAMPAIGN_PATH, campaign_id)
+                saved = self.campaign.begin(self.cfg["max_run_minutes"], self.cfg["goal_max_sends"], self.cfg["max_handovers"])
+                self.goal_sends = saved["sends"]
+                self.goal_sent = self.goal_sends > 0
+                self.handover_count = saved["handovers"]
+                self.run_deadline = min(self.run_deadline, time.monotonic() + max(0, saved["deadline"] - time.time()))
+                self.log("Durable campaign: %d sends used; %d seconds remaining." % (self.goal_sends, max(0, int(self.run_deadline-time.monotonic()))))
+            except Exception as exc:
+                self.log("Campaign start blocked: %s" % (str(exc) if isinstance(exc, BudgetBlocked) else type(exc).__name__), "warn")
+                self._stop_watching()
+                return
         self.log("Run settings: %d min, idle %ds, scan %ds, max %d sends; dry run %s." % (
             self.cfg["max_run_minutes"], self.cfg["idle_quiet_s"], self.cfg["scan_interval_s"],
             self.cfg["goal_max_sends"], "ON" if self.cfg["dry_run"] else "OFF"))
@@ -1242,6 +1270,20 @@ class MonitorWorker(threading.Thread):
     def release_claim(self):
         release_claim(self.claim)
         self.claim = None
+        release_claim(self.campaign_claim)
+        self.campaign_claim = None
+        self.campaign = None
+        self.campaign_pending = False
+
+    def _reserve_campaign_send(self):
+        if self.campaign is not None:
+            self.goal_sends = self.campaign.reserve()
+            self.campaign_pending = True
+
+    def _settle_campaign_send(self, no_write=False):
+        if self.campaign is not None and self.campaign_pending:
+            self.goal_sends = self.campaign.settle(no_write=no_write)
+            self.campaign_pending = False
 
     def run(self):
         import uiautomation as auto
@@ -1443,6 +1485,10 @@ class MonitorWorker(threading.Thread):
         self._send_message()
 
     def _send_message(self):
+        if self.goal_sends >= self.cfg.get("goal_max_sends", 30) or (self.run_deadline is not None and time.monotonic() >= self.run_deadline):
+            self.log("Send budget or deadline reached; no continuation sent.", "warn")
+            self._stop_watching()
+            return False
         if self.focus_paused or time.monotonic() < self.focus_retry_at:
             return False
         try:
@@ -1461,6 +1507,7 @@ class MonitorWorker(threading.Thread):
                            % (self.cfg["goal"],
                               self.cfg.get("goal_done_marker", "GOAL REACHED"), message))
             if not self.cfg.get("dry_run"):
+                self._reserve_campaign_send()
                 self.pending_tail = last_assistant_text(doc, state.prompt)
                 self.goal_acknowledged = False
                 self.pending_since = time.monotonic()
@@ -1470,13 +1517,24 @@ class MonitorWorker(threading.Thread):
             self.focus_deferrals = 0
             self.focus_retry_at = 0.0
             self.goal_sent = True
-            self.goal_sends += 1
+            if self.campaign is None:
+                self.goal_sends += 1
             self.idle_since = None
             self.retry_count = 0
             self.emit("status", dict(action="sent", busy=False, limit=None, reset=None))
             self.log("Message sent (%d under the current goal)." % self.goal_sends)
             return True
+        except BudgetBlocked as exc:
+            self.log("Campaign blocked: %s" % exc, "warn")
+            self._stop_watching()
+            return False
         except BeforeWriteDeferred as exc:
+            try:
+                self._settle_campaign_send(no_write=True)
+            except Exception:
+                self.log("Could not release durable send reservation; inspect before restarting.", "warn")
+                self._stop_watching()
+                return False
             self.pending_send = False
             self.pending_since = None
             self.focus_deferrals += 1
@@ -1494,8 +1552,8 @@ class MonitorWorker(threading.Thread):
             self.log(f"Send failed: {exc}", "warn")
         except Exception as exc:
             self.log(f"Send failed: {exc!r}", "warn")
-        if self.pending_send:
-            self.log("Send outcome uncertain; inspect the composer/session before restarting.", "warn")
+        if self.pending_send or self.campaign_pending or self.campaign is not None:
+            self.log("Send outcome uncertain or campaign storage unavailable; inspect the composer/session before restarting.", "warn")
             self._stop_watching()
             self.emit("status", dict(action="send_uncertain", busy=False, limit=None, reset=None))
         return False
@@ -1533,7 +1591,9 @@ class MonitorWorker(threading.Thread):
                     raise RuntimeError("Hard overflow: configure a sanitized checkpoint before rollover")
                 if self.goal_sends + 2 > self.cfg.get("goal_max_sends", 30):
                     raise RuntimeError("Insufficient send budget for summary and rollover")
-                self.goal_sends += 1
+                self._reserve_campaign_send()
+                if self.campaign is None:
+                    self.goal_sends += 1
                 self.ui.send(st.prompt, self.cfg.get("handover_request_text", ""))
                 deadline = time.monotonic() + self.cfg.get("handover_max_wait_s", 300)
                 while time.monotonic() < deadline and not cancelled():
@@ -1549,6 +1609,7 @@ class MonitorWorker(threading.Thread):
                     if st.retry or st.resume or st.limit_phrase or st.approve or st.auth_error:
                         break
                     if tail and tail != old_tail and st.handover_ready and not st.busy:
+                        self._settle_campaign_send()
                         handover = tail
                         break
             if cancelled() or not handover:
@@ -1564,8 +1625,11 @@ class MonitorWorker(threading.Thread):
             new_btn = unique_named(doc.walk(), "New session", ("ButtonControl",))
             if new_btn is None:
                 raise RuntimeError("Unique New session button not found")
+            if self.campaign is not None:
+                self.handover_count = self.campaign.reserve_handover()
             self.ui.click(new_btn)
-            self.handover_count += 1
+            if self.campaign is None:
+                self.handover_count += 1
             deadline = time.monotonic() + self.cfg.get("new_session_wait_s", 20)
             fresh = None
             consecutive = 0
@@ -1597,7 +1661,9 @@ class MonitorWorker(threading.Thread):
             self.pending_since = time.monotonic()
             self.pending_send = True
             self.goal_acknowledged = False
-            self.goal_sends += 1
+            self._reserve_campaign_send()
+            if self.campaign is None:
+                self.goal_sends += 1
             self.ui.send(fresh.prompt, message)
             self.goal_sent = True
             self.idle_since = None
@@ -1615,6 +1681,7 @@ class MonitorWorker(threading.Thread):
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
         if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error or (tail and tail != self.pending_tail)):
+            self._settle_campaign_send()
             self.pending_send = False
             self.pending_since = None
             if self.ack_warned:
@@ -1794,6 +1861,13 @@ class App(tk.Tk):
             if value is None:
                 return
             timing[key] = value
+        campaign_id = simpledialog.askstring("Durable campaign ID", "Optional unique campaign ID. Reuse only for the same inspected chat and goal. Blank = per-run limits. An uncertain send blocks restart.", parent=self, initialvalue=self.cfg["campaign_id"])
+        if campaign_id is None:
+            return
+        campaign_id = campaign_id.strip()
+        if len(campaign_id) > 128:
+            messagebox.showerror("Campaign ID", "Use at most 128 characters.", parent=self)
+            return
         labels = simpledialog.askstring("Model fallback", "Exact UIA picker labels, comma separated (current model first). Leave empty to disable:",
                                         initialvalue=", ".join(self.cfg["model_fallback_labels"]), parent=self)
         if labels is None:
@@ -1813,7 +1887,7 @@ class App(tk.Tk):
         if checkpoint and not read_checkpoint(checkpoint):
             messagebox.showerror("Checkpoint unavailable", "Select an existing, nonempty UTF-8 sanitized checkpoint (at most 24,000 bytes). No changes were saved.", parent=self)
             return
-        payload = {**timing, "handover_checkpoint_path": checkpoint,
+        payload = {**timing, "campaign_id": campaign_id, "handover_checkpoint_path": checkpoint,
                    "max_run_minutes": minutes, "model_fallback_labels": models,
                    "auto_model_switch": enable, "freeinference_daily_reset": free}
         if not checkpoint:

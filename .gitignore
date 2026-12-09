@@ -5,3 +5,5 @@ __pycache__/
 *_err.txt
 cline_auto_continue_config.json
 .agents/
+
+cline_campaign_budget.sqlite*
