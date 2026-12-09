@@ -4,3 +4,4 @@ __pycache__/
 *_out.txt
 *_err.txt
 cline_auto_continue_config.json
+.agents/
