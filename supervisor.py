@@ -126,6 +126,26 @@ def supervisor_owner(path):
         db.close()
 
 
+class PanelLaunchJournal:
+    """A supervisor crash must not authorize a second potentially active panel."""
+    def __init__(self, path):
+        self.path = path
+
+    def reserve(self, token):
+        with sqlite3.connect(self.path, timeout=1) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS panel_launch(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)")
+            db.execute("BEGIN IMMEDIATE")
+            return db.execute("INSERT OR IGNORE INTO panel_launch VALUES(1,?)", (token,)).rowcount == 1
+
+    def settle(self, token, child):
+        # Only the original Popen handle can demonstrate exit in this process.
+        # A missing/reused PID is not a recovery authorization.
+        if child.poll() is None:
+            return False
+        with sqlite3.connect(self.path, timeout=1) as db:
+            return db.execute("DELETE FROM panel_launch WHERE id=1 AND token=?", (token,)).rowcount == 1
+
+
 def restart_delay(attempt, sample):
     if type(attempt) is not int or attempt < 0 or not 0 <= sample <= 1:
         raise ValueError("Invalid backoff inputs")
@@ -137,18 +157,21 @@ def main():
     budget = RestartBudget(root / "cline_supervisor.sqlite")
     try:
         with supervisor_owner(root / "cline_supervisor_owner.sqlite"):
-            return supervise(root, budget)
+            return supervise(root, budget, PanelLaunchJournal(root / "cline_supervisor_panel.sqlite"))
     except sqlite3.Error:
         print("Supervisor ownership unavailable; not opening another panel.", flush=True)
         return 1
 
 
-def supervise(root, budget):
+def supervise(root, budget, journal):
     with tempfile.TemporaryDirectory(prefix="cline-watcher-") as tmp:
         path = Path(tmp) / "heartbeat.json"
         for attempt in range(4):
             token = uuid.uuid4().hex
             env = dict(os.environ, CLINE_WATCHER_HEARTBEAT=str(path), CLINE_WATCHER_TOKEN=token)
+            if not journal.reserve(token):
+                print("Prior panel launch unresolved; inspect the old panel and Cline before manual reconciliation.", flush=True)
+                return 1
             child = subprocess.Popen([sys.executable, str(root/"cline_auto_continue.py")], cwd=root, env=env)
             started = last_seen = time.monotonic()
             seen = closing = False
@@ -180,6 +203,8 @@ def supervise(root, budget):
             finally:
                 if child.poll() is None:
                     terminate_owned_child(child)
+                if not journal.settle(token, child):
+                    raise RuntimeError("Panel exit not durably settled; no restart")
             if attempt < 3:
                 if not budget.reserve():
                     print("Durable restart allowance unavailable or exhausted; stopping idle-panel recovery.", flush=True)
