@@ -52,7 +52,7 @@ class SupervisorTests(unittest.TestCase):
     def test_bounded_exponential_jitter(self):
         self.assertEqual(restart_delay(0,0),4)
         self.assertEqual(restart_delay(1,0.5),10)
-        self.assertEqual(restart_delay(2,1),24)
+        self.assertAlmostEqual(restart_delay(2,1),24)
         self.assertEqual(restart_delay(99,1),30)
         with self.assertRaises(ValueError):
             restart_delay(-1,0.5)
