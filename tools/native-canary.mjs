@@ -3,12 +3,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 export const hash = value => createHash('sha256').update(value).digest('hex');
-const sessionIdentity = record => record?.sessionId ?? record?.id ?? record?.manifest?.sessionId;
-const idle = record => ['idle','completed'].includes(record?.status ?? record?.manifest?.status);
+// ClineCore.get returns SessionRecord, not the snake_case SessionManifest artifact.
+const sessionIdentity = record => record?.sessionId;
+const idle = record => record?.status==='idle';
 function userText(message) {
   if (message?.role !== 'user') return '';
   if (typeof message.content === 'string') return message.content;
-  if (Array.isArray(message.content)) return message.content.filter(x => x?.type === 'text' && typeof x.text === 'string').map(x => x.text).join('');
+  if (Array.isArray(message.content) && message.content.every(x => x?.type === 'text' && typeof x.text === 'string')) return message.content.map(x => x.text).join('');
   return '';
 }
 export class NativeJournal {
@@ -42,7 +43,7 @@ export async function sendDisposableCanary({core,sessionId,journal,enabled=false
     if(event?.payload?.sessionId !== sessionId) return;
     events++;
     // Activity before the send is not proof of idleness.
-    if(!sending && event.type==='status' && !['idle','completed'].includes(event.payload.status)) unexpectedActivity=true;
+    if(!sending && ((event.type==='status' && event.payload.status!=='idle') || event.type==='ended' || event.type==='pending_prompt_submitted' || (event.type==='pending_prompts' && event.payload.prompts?.length))) unexpectedActivity=true;
   },{sessionId});
   const start=now();
   try {
@@ -50,6 +51,7 @@ export async function sendDisposableCanary({core,sessionId,journal,enabled=false
     if(sessionIdentity(first)!==sessionId || !idle(first) || unexpectedActivity) throw new Error('session unavailable or not confirmed idle');
     const before=await core.readMessages(sessionId);
     if(!Array.isArray(before)) throw new Error('message history unavailable');
+    const prefix=before.map(message=>hash(JSON.stringify(message)));
     const second=await core.get(sessionId);
     if(sessionIdentity(second)!==sessionId || !idle(second) || unexpectedActivity) throw new Error('session changed during preflight');
     // Durable intent before any external action. No automatic refund or replay.
@@ -57,8 +59,9 @@ export async function sendDisposableCanary({core,sessionId,journal,enabled=false
     sending=true;
     const result=await core.send({sessionId,prompt});
     const after=await core.readMessages(sessionId);
-    const matched=Array.isArray(after) && after.slice(before.length).filter(message=>userText(message)===prompt).length===1;
-    if(result?.finishReason!=='completed' || result?.text?.trim()!=='CANARY_OK' || !matched) throw new Error('canary outcome uncertain');
+    const last=await core.get(sessionId);
+    const matched=Array.isArray(after) && after.length>prefix.length && prefix.every((value,i)=>value===hash(JSON.stringify(after[i]))) && after.filter(message=>userText(message)===prompt).length===1 && after.slice(prefix.length).filter(message=>userText(message)===prompt).length===1;
+    if(result?.finishReason!=='completed' || result?.text?.trim()!=='CANARY_OK' || !matched || sessionIdentity(last)!==sessionId || !idle(last)) throw new Error('canary outcome uncertain');
     journal.complete(sessionId,operation);
     onMetric({sessionHash:hash(sessionId).slice(0,12),state:'completed',events,elapsedMs:Math.max(0,now()-start)});
     return {completed:true,events};
