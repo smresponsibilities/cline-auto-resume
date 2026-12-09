@@ -1,6 +1,10 @@
 """Opt-in process watchdog. Restarts only its own panel, always idle.
 No Cline process termination, synthetic input, or automatic re-arming."""
 import json
+import math
+import random
+import sqlite3
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -72,8 +76,74 @@ def terminate_owned_child(child):
             child.wait(timeout=5)
 
 
+class RestartBudget:
+    """Persist automatic restart allowance across supervisor processes.
+    This does not authorize reattaching to a conversation or clearing intent.
+    """
+    def __init__(self, path, clock=time.time, cap=3, window=1800):
+        self.path = path
+        self.clock = clock
+        self.cap = cap
+        self.window = window
+
+    def reserve(self):
+        now = self.clock()
+        if not math.isfinite(now) or now < 0:
+            return False
+        try:
+            db = sqlite3.connect(self.path, timeout=1)
+            try:
+                db.executescript("CREATE TABLE IF NOT EXISTS restart_events(at REAL NOT NULL);"
+                                 "CREATE TABLE IF NOT EXISTS restart_clock(id INTEGER PRIMARY KEY CHECK(id=1), at REAL NOT NULL);")
+                db.execute("BEGIN IMMEDIATE")
+                previous = db.execute("SELECT at FROM restart_clock WHERE id=1").fetchone()
+                if previous is not None and now < previous[0]:
+                    db.rollback()
+                    return False
+                db.execute("DELETE FROM restart_events WHERE at <= ?", (now - self.window,))
+                count = db.execute("SELECT COUNT(*) FROM restart_events").fetchone()[0]
+                if count >= self.cap:
+                    db.rollback()
+                    return False
+                db.execute("INSERT INTO restart_events(at) VALUES(?)", (now,))
+                db.execute("INSERT INTO restart_clock(id,at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET at=excluded.at", (now,))
+                db.commit()
+                return True
+            finally:
+                db.close()
+        except sqlite3.Error:
+            return False
+
+
+@contextmanager
+def supervisor_owner(path):
+    """A separate SQLite lock is held for the lifetime of this supervisor."""
+    db = sqlite3.connect(path, timeout=0)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        yield
+    finally:
+        db.close()
+
+
+def restart_delay(attempt, sample):
+    if type(attempt) is not int or attempt < 0 or not 0 <= sample <= 1:
+        raise ValueError("Invalid backoff inputs")
+    return min(30, 5 * (2 ** min(attempt, 3)) * (0.8 + 0.4 * sample))
+
+
 def main():
     root = Path(__file__).resolve().parent
+    budget = RestartBudget(root / "cline_supervisor.sqlite")
+    try:
+        with supervisor_owner(root / "cline_supervisor_owner.sqlite"):
+            return supervise(root, budget)
+    except sqlite3.Error:
+        print("Supervisor ownership unavailable; not opening another panel.", flush=True)
+        return 1
+
+
+def supervise(root, budget):
     with tempfile.TemporaryDirectory(prefix="cline-watcher-") as tmp:
         path = Path(tmp) / "heartbeat.json"
         for attempt in range(4):
@@ -111,7 +181,10 @@ def main():
                 if child.poll() is None:
                     terminate_owned_child(child)
             if attempt < 3:
-                time.sleep(min(30, 5*(attempt+1)))
+                if not budget.reserve():
+                    print("Durable restart allowance unavailable or exhausted; stopping idle-panel recovery.", flush=True)
+                    return 1
+                time.sleep(restart_delay(attempt, random.random()))
         print("Watcher restart cap reached. Cline was not stopped or re-armed.", flush=True)
         return 1
 
