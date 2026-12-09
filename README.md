@@ -156,3 +156,7 @@ Stop watching, then choose **15-hour preset**. It applies to existing saved conf
 ### Composer focus recovery
 
 Cline Desktop can expose the composer as a ComboBox whose editable descendant, rather than the wrapper, owns keyboard focus. The sender checks actual focused UIA runtime identity and ancestry, attempts bounded focus acquisition, verifies the editable field is empty and confirms exact readback before Enter. A proven pre-write focus failure defers for 15 seconds, with a three-attempt cap. Any uncertainty after writing still stops, leaving the draft untouched. The panel shows stopped/uncertain status rather than a stale idle message. This does not yet pin a specific conversation ID; real desktop canary remains required.
+
+## Overnight incident recovery (December 9)
+
+Temporary foreground loss no longer ends the watcher: after three proven pre-write deferrals it pauses without typing, and resumes only when the selected host is foreground and input quiet. A delayed acknowledgement remains observation-only until fresh evidence or the run deadline; it is never blindly replayed. Missing accessibility is visible and resets the idle timer. Synthetic test logs are isolated from the production log. The resource probe has a 15-second bounded subprocess timeout; unavailable samples remain unavailable rather than crashing its standalone diagnostic. A frozen native UIA call still requires an external watchdog; an actual conversation ID is not pinned. See the operations report for evidence.

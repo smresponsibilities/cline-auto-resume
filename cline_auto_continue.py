@@ -1076,6 +1076,10 @@ class MonitorWorker(threading.Thread):
         self.goal_acknowledged = False
         self.focus_deferrals = 0
         self.focus_retry_at = 0.0
+        self.focus_paused = False
+        self.ack_warned = False
+        self.scan_missing_since = None
+        self.log_path = LOG_PATH
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -1091,7 +1095,7 @@ class MonitorWorker(threading.Thread):
         stamp = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}"
         self.emit("log", (f"[{stamp}] {message}", level))
         try:
-            with open(LOG_PATH, "a", encoding="utf-8") as f:
+            with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp}] {message}\n")
         except OSError:
             pass
@@ -1182,6 +1186,9 @@ class MonitorWorker(threading.Thread):
         self.goal_acknowledged = False
         self.focus_deferrals = 0
         self.focus_retry_at = 0.0
+        self.focus_paused = False
+        self.ack_warned = False
+        self.scan_missing_since = None
         self.next_scan = 0.0
         self.idle_since = self.reset_at = self.limit_seen_at = None
         self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
@@ -1244,10 +1251,21 @@ class MonitorWorker(threading.Thread):
 
     def _scan(self):
         """One read-decide-act pass over the watched window."""
-        root = self.ui.snapshot()
-        doc = self.ui.webview_root(root)
+        try:
+            root = self.ui.snapshot()
+            doc = self.ui.webview_root(root)
+        except Exception:
+            doc = None
         if doc is None:
+            if self.scan_missing_since is None:
+                self.scan_missing_since = time.monotonic()
+                self.log("Accessibility unavailable; observing only until the selected host is readable.", "warn")
+            self.idle_since = None
+            self.emit("status", dict(action="scan_missing", busy=False, limit=None, reset=None))
             return
+        if self.scan_missing_since is not None:
+            self.log("Accessibility recovered after %ds." % (time.monotonic() - self.scan_missing_since))
+            self.scan_missing_since = None
         state = read_state(doc, self.cfg.get("goal_done_marker"))
         tail = last_assistant_text(doc, state.prompt) if state.prompt is not None else ""
         state = refine_state(state, tail, self.cfg.get("goal_done_marker"))
@@ -1260,8 +1278,10 @@ class MonitorWorker(threading.Thread):
             return
         if self.pending_send:
             if self.pending_since is not None and time.monotonic() - self.pending_since >= self.cfg.get("send_ack_timeout_s", 120):
-                self.log("Continuation acknowledgement timed out; inspect the chat before restarting.", "warn")
-                self._stop_watching()
+                if not self.ack_warned:
+                    self.log("Acknowledgement delayed; observing for late evidence. No replay will be attempted.", "warn")
+                    self.ack_warned = True
+                self.emit("status", dict(action="ack_pending", busy=False, limit=None, reset=None))
             return
         self.emit("status", dict(
             action=action, busy=state.busy, limit=state.limit_phrase,
@@ -1280,6 +1300,14 @@ class MonitorWorker(threading.Thread):
             return
         if state.busy:
             return
+        if self.focus_paused:
+            if user32.GetForegroundWindow() != self.hwnd or self.guard.user_busy():
+                self.emit("status", dict(action="focus_paused", busy=False, limit=None, reset=None))
+                return
+            self.focus_paused = False
+            self.focus_deferrals = 0
+            self.focus_retry_at = time.monotonic()
+            self.idle_since = None
         if state.context_phrase and not state.limit_phrase and not state.approve:
             if self.cfg.get("auto_handover") and not self.handover_active:
                 self._handover(state)
@@ -1345,6 +1373,16 @@ class MonitorWorker(threading.Thread):
 
     def _handle_send(self, state):
         now = time.monotonic()
+        if self.focus_paused:
+            if user32.GetForegroundWindow() != self.hwnd or self.guard.user_busy():
+                self.idle_since = None
+                self.emit("status", dict(action="focus_paused", busy=False, limit=None, reset=None))
+                return
+            self.focus_paused = False
+            self.focus_deferrals = 0
+            self.focus_retry_at = now
+            self.idle_since = None
+            self.log("Selected host foreground restored; restarting idle timer.")
         if self.idle_since is None:
             self.idle_since = now
         quiet_s = self.cfg.get("idle_quiet_s", 180)
@@ -1378,7 +1416,7 @@ class MonitorWorker(threading.Thread):
         self._send_message()
 
     def _send_message(self):
-        if time.monotonic() < self.focus_retry_at:
+        if self.focus_paused or time.monotonic() < self.focus_retry_at:
             return False
         try:
             root = self.ui.snapshot()
@@ -1399,6 +1437,7 @@ class MonitorWorker(threading.Thread):
                 self.pending_tail = last_assistant_text(doc, state.prompt)
                 self.goal_acknowledged = False
                 self.pending_since = time.monotonic()
+                self.ack_warned = False
                 self.pending_send = True
             self.ui.send(state.prompt, message)
             self.focus_deferrals = 0
@@ -1417,8 +1456,10 @@ class MonitorWorker(threading.Thread):
             self.focus_retry_at = time.monotonic() + 15
             self.log("Send deferred before writing (%d/3): %s" % (self.focus_deferrals, exc), "warn")
             if self.focus_deferrals >= 3:
-                self.log("Focus retry cap reached; select the intended chat and restart.", "warn")
-                self._stop_watching()
+                self.log("Focus retry cap reached; monitoring paused until selected host is foreground and input is quiet.", "warn")
+                self.focus_paused = True
+                self.idle_since = None
+                self.emit("status", dict(action="focus_paused", busy=False, limit=None, reset=None))
             else:
                 self.emit("status", dict(action="focus_retry", busy=False, limit=None, reset=None))
             return False
@@ -1547,6 +1588,9 @@ class MonitorWorker(threading.Thread):
         if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error or (tail and tail != self.pending_tail)):
             self.pending_send = False
             self.pending_since = None
+            if self.ack_warned:
+                self.log("Delayed continuation acknowledgement observed; resuming monitoring.")
+            self.ack_warned = False
             self.goal_acknowledged = bool(tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase))
         elif self.goal_sent and tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase):
             self.goal_acknowledged = True
@@ -1826,6 +1870,9 @@ class App(tk.Tk):
             "send": "Task idle — will send the continue message.",
             "sent": "Message sent — watching for the next state.",
             "focus_retry": "Focus not verified; no text sent. Retrying within limit.",
+            "focus_paused": "Paused for focus — select the intended chat and leave it foreground.",
+            "ack_pending": "Waiting for delayed send evidence — no duplicate continuation.",
+            "scan_missing": "Accessibility unavailable — observing only.",
             "stopped": "IDLE — watcher stopped.",
             "send_uncertain": "STOPPED — inspect composer before restarting.",
             "goal_done": "GOAL REACHED — stopped watching.",

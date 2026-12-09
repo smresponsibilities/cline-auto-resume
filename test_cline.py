@@ -7,12 +7,19 @@ Run:  py test_cline.py
 import datetime as dt
 import sys
 import os
+import tempfile as _logtemp
+import atexit as _logexit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cline_auto_continue import (DEFAULT_CONFIG, Node, decide_action,          # noqa: E402
                                  detect_limit_notice, find_prompt, parse_reset_time,
                                  read_state)
+
+import cline_auto_continue as _app
+_test_log_dir = _logtemp.TemporaryDirectory()
+_logexit.register(_test_log_dir.cleanup)
+_app.LOG_PATH = os.path.join(_test_log_dir.name, "test.log")
 
 NOW = dt.datetime(2026, 12, 9, 13, 22, 0)
 FAILURES = []
@@ -474,7 +481,10 @@ with patch.object(w, "_stop_watching", side_effect=lambda: setattr(w,"state",w.I
     w._send_message()
     w.focus_retry_at = 0
     w._send_message()
-    check("third pre-write failure stops without sending", w.state == w.IDLE and w.ui.attempts == 3 and w.goal_sends == 0)
+    check("third pre-write failure pauses without sending", w.state == w.MONITORING and w.focus_paused and w.ui.attempts == 3 and w.goal_sends == 0)
+    w.focus_retry_at = 0
+    w._send_message()
+    check("paused focus cannot replay", w.ui.attempts == 3)
 w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False})
 w.state, w.claim = w.MONITORING, object()
 w.ui = SendFixture(RuntimeError)
@@ -486,6 +496,24 @@ w.state, w.claim = w.MONITORING, object()
 w.ui = SendFixture(None)
 w.focus_deferrals = 2
 check("successful send resets focus retries", w._send_message() and w.focus_deferrals == 0 and w.goal_sends == 1)
+
+# Overnight recovery: delayed acknowledgements and missing accessibility never replay.
+w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False})
+w.state, w.claim = w.MONITORING, object()
+w.ui = SendFixture(None)
+w.pending_send, w.pending_tail, w.pending_since = True, "old", -10000
+with patch("cline_auto_continue.last_assistant_text", return_value="old"):
+    w._scan()
+    check("late ack waits without stopping or sending", w.pending_send and w.ack_warned and w.state == w.MONITORING and w.ui.attempts == 0)
+with patch("cline_auto_continue.last_assistant_text", return_value="new response"):
+    w._scan()
+    check("late ack releases pending", not w.pending_send and not w.ack_warned)
+w = MonitorWorker(queue.Queue(), cfg)
+w.ui = SendFixture(None)
+w.ui.webview_root = lambda root: None
+w._scan()
+check("missing UI reports observation without action", w.scan_missing_since is not None and w.ui.attempts == 0)
+check("test worker log isolated", w.log_path == _app.LOG_PATH and "test.log" in w.log_path)
 
 print()
 if FAILURES:
