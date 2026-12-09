@@ -3,7 +3,7 @@ import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
-from supervisor import HeartbeatWriter, read_heartbeat, restart_decision, RestartBudget, supervisor_owner, restart_delay
+from supervisor import HeartbeatWriter, read_heartbeat, restart_decision, RestartBudget, supervisor_owner, restart_delay, PanelLaunchJournal
 
 class SupervisorTests(unittest.TestCase):
     def test_decisions(self):
@@ -56,5 +56,21 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(restart_delay(99,1),30)
         with self.assertRaises(ValueError):
             restart_delay(-1,0.5)
+    def test_panel_launch_journal_survives_supervisor_restart(self):
+        class Child:
+            def __init__(self, code):
+                self.code = code
+            def poll(self):
+                return self.code
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "panel.sqlite"
+            self.assertTrue(PanelLaunchJournal(path).reserve("original"))
+            reopened = PanelLaunchJournal(path)
+            self.assertFalse(reopened.reserve("replacement"))
+            self.assertFalse(reopened.settle("original", Child(None)))
+            self.assertFalse(reopened.settle("wrong", Child(0)))
+            self.assertFalse(reopened.reserve("replacement"))
+            self.assertTrue(reopened.settle("original", Child(0)))
+            self.assertTrue(reopened.reserve("replacement"))
 if __name__ == "__main__":
     unittest.main()
