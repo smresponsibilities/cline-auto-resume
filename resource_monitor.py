@@ -84,7 +84,7 @@ def parse_sample(raw):
 def sample_windows():
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_SAMPLE],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
     return parse_sample(result.stdout.lstrip("\ufeff"))
 
@@ -158,4 +158,8 @@ class ResourceMonitor(threading.Thread):
 
 
 if __name__ == "__main__":
-    print(ResourceTrend().update(sample_windows())[0])
+    try:
+        sample = sample_windows()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        sample = None
+    print(ResourceTrend().update(sample)[0])

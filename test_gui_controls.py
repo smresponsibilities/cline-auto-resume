@@ -6,6 +6,7 @@ from cline_auto_continue import App, DEFAULT_CONFIG, long_run_options, load_conf
 
 with tempfile.TemporaryDirectory() as tmp:
     with patch("cline_auto_continue.CONFIG_PATH", os.path.join(tmp, "config.json")), \
+         patch("cline_auto_continue.LOG_PATH", os.path.join(tmp, "test.log")), \
          patch("cline_auto_continue.MonitorWorker.start"), \
          patch("cline_auto_continue.MonitorWorker.join"):
         app = App({**DEFAULT_CONFIG, "monitor_chrome": False})

@@ -86,7 +86,7 @@ class ResourceTests(unittest.TestCase):
         run.return_value.stdout = payload()
         self.assertEqual(sample_windows().chrome_processes,24)
         args, kw = run.call_args
-        self.assertEqual(kw["timeout"],8)
+        self.assertEqual(kw["timeout"],15)
         command = args[0][-1].lower()
         for forbidden in ("stop-process","taskkill","terminate","commandline"):
             self.assertNotIn(forbidden,command)

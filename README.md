@@ -156,3 +156,31 @@ Stop watching, then choose **15-hour preset**. It applies to existing saved conf
 ### Composer focus recovery
 
 Cline Desktop can expose the composer as a ComboBox whose editable descendant, rather than the wrapper, owns keyboard focus. The sender checks actual focused UIA runtime identity and ancestry, attempts bounded focus acquisition, verifies the editable field is empty and confirms exact readback before Enter. A proven pre-write focus failure defers for 15 seconds, with a three-attempt cap. Any uncertainty after writing still stops, leaving the draft untouched. The panel shows stopped/uncertain status rather than a stale idle message. This does not yet pin a specific conversation ID; real desktop canary remains required.
+
+## Overnight incident recovery (December 9)
+
+Temporary foreground loss no longer ends the watcher: after three proven pre-write deferrals it pauses without typing, and resumes only when the selected host is foreground and input quiet. A delayed acknowledgement remains observation-only until fresh evidence or the run deadline; it is never blindly replayed. Missing accessibility is visible and resets the idle timer. Synthetic test logs are isolated from the production log. The resource probe has a 15-second bounded subprocess timeout; unavailable samples remain unavailable rather than crashing its standalone diagnostic. A frozen native UIA call still requires an external watchdog; an actual conversation ID is not pinned. See the operations report for evidence.
+
+### UI Automation heartbeat
+
+The Tk panel independently checks the COM worker heartbeat. If a monitored worker is stuck for 60 seconds, it latches the stop event and displays a clear stalled status. Late native returns cannot rearm it; inspect any pending draft or send before reopening the panel. Legitimate handover polling renews its heartbeat. This detects hangs while the GUI is responsive; it cannot cancel a native call already in progress and is not an external process supervisor. No automatic restart after uncertain input. For native session IDs the migration target is Cline's documented SDK `ClineCore.list/get/send` with Hub backend; test installed version and shared session visibility using a disposable chat before enabling a native sender. CLI headless resume has reported compatibility failures, so do not assume `--id --json` works on every installed build.
+
+### Optional persistent campaign limits
+
+In Night / model settings enter an operator-chosen unique campaign ID, then use the same ID only for the same inspected chat and goal. Blank preserves the existing per-run mode. Live runs store a hash, fixed deadline, caps, counts and a pending flag in `cline_campaign_budget.sqlite` (ignored by Git). Dry runs do not consume it. Restart does not replenish the original allowance. The watcher records intent before sending, refunds only a proven pre-write deferral, and leaves uncertain sends blocked. Do not delete the database or choose a new ID to work around an ambiguous send. If blocked, inspect the chat and keep it stopped; no automatic replay is provided. This is a campaign mutex and budget, not a native conversation lock; the operator must select the same intended chat after restart. Handover also consumes durable allowance. A wall-clock rollback blocks the budget. The manual Resume button obeys the runtime and send cap too.
+
+### Opt-in external panel watchdog
+
+Run `run_supervised.bat` instead of `run.bat` after closing the existing panel. The supervisor watches a private, token-bound heartbeat and restarts only its own Python panel process at most three times, with bounded backoff. A normal Close ends supervision. It never terminates Cline, never sends input and reopens **idle**. Inspect any draft, pending send, and intended chat before pressing Start. This deliberately does not auto-rearm after a freeze.
+
+### Native Cline identity compatibility probe
+
+The official Cline SDK documents `ClineCore.create({backendMode:'hub'})`, `get(sessionId)` and `send({sessionId,prompt})`. See https://github.com/cline/cline/blob/main/docs/sdk/reference/cline-core.mdx. The optional `tools/native-session-probe.mjs --session-id ID` checks an explicitly selected disposable session via an already installed `@cline/sdk`; it prints a hash, not session contents, and does not send. No dependency is installed automatically. Actual installed SDK compatibility, shared desktop session visibility and terminal event handling need local canaries before a native sender can replace UI Automation.
+
+### Native transport canary (experimental)
+
+After closing the UI watcher, select an idle disposable chat with no other controller. Use Node 22.13+ and an already installed compatible SDK: `node tools/run-native-canary.mjs --session-id ID --disposable-canary`. The fixed prompt requests only CANARY_OK, the client refuses tool approvals, verifies exact session identity and idle metadata, subscribes to filtered events, writes a durable unique intent before sending, and requires both a completed response and the exact new persisted user message. No message contents are logged. A failed or ambiguous send stays pending across restarts. Only one attempt per disposable session is permitted. Do not use with an active campaign or private data. Status/message schemas and Hub visibility require the real local canary; concurrent desktop input is not atomically fenced by the SDK. This is not yet a production looping sender or a replacement for the existing UI controller.
+
+### Recovering an uncertain native canary
+
+With the UI watcher stopped, run `node tools/audit-native-canary.mjs --session-id ID`. The SQLite journal is opened read-only, and the original prompt is matched by hash in the explicitly pinned session's persisted history. Output distinguishes no intent, missing prompt, duplicate prompt, observed prompt and observed terminal reply. An observed reply is evidence for operator review, not permission to resend or automatic proof of SDK completion. Pending intents remain pending across all audit outcomes. No message content or session ID is printed. See the ClineCore `get` and `readMessages` contract: https://github.com/cline/cline/blob/main/docs/sdk/reference/cline-core.mdx.

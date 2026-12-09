@@ -46,10 +46,13 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from tkinter import ttk, messagebox, simpledialog
 from resource_monitor import ResourceMonitor
+from campaign_budget import CampaignBudget, BudgetBlocked, campaign_key
+from supervisor import HeartbeatWriter
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "cline_auto_continue_config.json")
 LOG_PATH = os.path.join(BASE_DIR, "cline_auto_continue.log")
+CAMPAIGN_PATH = os.path.join(BASE_DIR, "cline_campaign_budget.sqlite")
 
 DEFAULT_CONFIG = {
     "language": "en",
@@ -78,6 +81,7 @@ DEFAULT_CONFIG = {
     "goal": "",                   # keep the chat working toward this; empty = off
     "goal_done_marker": "GOAL REACHED",  # the agent ends its final message with this
     "goal_max_sends": 30,         # safety cap on continue messages per chat
+    "campaign_id": "",           # explicit opt-in durable budget across restarts
     "auto_handover": False,
     "handover_checkpoint_path": "",  # operator-approved sanitized progress file
     "max_handovers": 4,
@@ -302,15 +306,19 @@ def _mutex_name(hwnd):
     return "ClineAutoResume:%d" % hwnd
 
 
-def claim_window(hwnd):
-    """Take this window for this copy; None when another copy already watches it."""
-    handle = ctypes.windll.kernel32.CreateMutexW(None, True, _mutex_name(hwnd))
+def claim_named_mutex(name):
+    handle = ctypes.windll.kernel32.CreateMutexW(None, True, name)
     if not handle:
         return None
     if ctypes.windll.kernel32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
         ctypes.windll.kernel32.CloseHandle(handle)
         return None
     return handle
+
+
+def claim_window(hwnd):
+    """Take this window for this copy; None when another copy already watches it."""
+    return claim_named_mutex(_mutex_name(hwnd))
 
 
 def release_claim(claim):
@@ -847,9 +855,13 @@ class ClineUI:
             raise RuntimeError("Someone is using the mouse; action deferred")
         self.worker._focus_window(self.worker.hwnd)
         if user32.GetForegroundWindow() != self.worker.hwnd:
-            raise RuntimeError("VS Code is not foreground")
+            raise RuntimeError("Selected Cline host is not foreground")
         if not node.visible or not node.control.IsEnabled or node.control.IsOffscreen:
             raise RuntimeError("Control is unavailable")
+        # Recheck after potentially blocking UIA property reads.
+        self._check_send_allowed()
+        if user32.GetForegroundWindow() != self.worker.hwnd:
+            raise BeforeWriteDeferred("Selected host lost foreground")
         self.clicks += 1
         self.worker.guard.mark_own_input()
         node.control.Click(simulateMove=False)
@@ -924,6 +936,7 @@ class ClineUI:
             writable = pattern is not None and not pattern.IsReadOnly
         except Exception:
             writable = False
+        self._check_send_allowed()
         if writable:
             try:
                 pattern.SetValue(text)
@@ -934,6 +947,7 @@ class ClineUI:
         if not wrote_value:
             if not set_clipboard_text(text):
                 raise RuntimeError("Could not paste the message")
+            self._check_send_allowed()
             self.worker.guard.mark_own_input()
             auto.SendKeys("^v", interval=0.01, waitTime=0.05)
         if self._value(field) != text.strip():
@@ -944,6 +958,8 @@ class ClineUI:
                 (w.run_deadline is not None and time.monotonic() >= w.run_deadline) or
                 current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId())):
             raise RuntimeError("Composer focus or ownership changed; draft left unsent")
+        if w._stop_event.is_set() or not w.cmds.empty():
+            raise RuntimeError("Stop requested; draft left unsent")
         w.guard.mark_own_input()
         auto.SendKeys("{Enter}", waitTime=0.2)
 
@@ -1076,6 +1092,15 @@ class MonitorWorker(threading.Thread):
         self.goal_acknowledged = False
         self.focus_deferrals = 0
         self.focus_retry_at = 0.0
+        self.focus_paused = False
+        self.ack_warned = False
+        self.scan_missing_since = None
+        self.log_path = LOG_PATH
+        self.last_heartbeat = time.monotonic()
+        self.watchdog_latched = False
+        self.campaign = None
+        self.campaign_claim = None
+        self.campaign_pending = False
 
     # --- API for the UI thread ---
     def command(self, name, payload=None):
@@ -1084,6 +1109,21 @@ class MonitorWorker(threading.Thread):
     def shutdown(self):
         self._stop_event.set()
 
+    def heartbeat(self):
+        self.last_heartbeat = time.monotonic()
+
+    def check_heartbeat(self, now=None, timeout=60):
+        """Called outside the COM worker; a stalled call must not later send stale input."""
+        now = time.monotonic() if now is None else now
+        if self.watchdog_latched:
+            return True
+        if self.state not in (self.STARTING, self.MONITORING) or now - self.last_heartbeat < timeout:
+            return False
+        self.watchdog_latched = True
+        self._stop_event.set()
+        self.log("UI Automation worker heartbeat stalled; actions disabled. Inspect the chat before reopening the watcher.", "warn")
+        return True
+
     def emit(self, kind, data=None):
         self.out.put((kind, data))
 
@@ -1091,7 +1131,7 @@ class MonitorWorker(threading.Thread):
         stamp = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}"
         self.emit("log", (f"[{stamp}] {message}", level))
         try:
-            with open(LOG_PATH, "a", encoding="utf-8") as f:
+            with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp}] {message}\n")
         except OSError:
             pass
@@ -1121,9 +1161,7 @@ class MonitorWorker(threading.Thread):
         self.start_deadline = None
         self.reset_at = self.limit_seen_at = self.idle_since = None
         self.retry_count = 0
-        if self.claim:
-            release_claim(self.claim)
-            self.claim = None
+        self.release_claim()
         keep_awake(False)
         self.emit("status", dict(action="stopped", busy=False, limit=None, reset=None))
 
@@ -1149,6 +1187,9 @@ class MonitorWorker(threading.Thread):
                 self._stop_watching()
                 self.log("Stopped watching.")
             elif name == "config":
+                if self.state != self.IDLE and (self.cfg.get("campaign_id") or payload.get("campaign_id")) and (payload.get("campaign_id", self.cfg["campaign_id"]) != self.cfg["campaign_id"] or payload.get("dry_run", self.cfg["dry_run"]) != self.cfg["dry_run"]):
+                    self._stop_watching()
+                    self.log("Campaign/dry-run change stopped the watcher; restart explicitly.", "warn")
                 self.cfg.update(payload)
                 self.guard.quiet_s = self.cfg.get("foreign_input_quiet_s", 10)
                 self.next_scan = 0.0
@@ -1156,7 +1197,7 @@ class MonitorWorker(threading.Thread):
                 self._send_now()
 
     def _begin(self):
-        if self.state != self.IDLE:
+        if self._stop_event.is_set() or self.state != self.IDLE:
             return
         if not self.hwnd:
             wins = self._enum_windows()
@@ -1182,9 +1223,29 @@ class MonitorWorker(threading.Thread):
         self.goal_acknowledged = False
         self.focus_deferrals = 0
         self.focus_retry_at = 0.0
+        self.focus_paused = False
+        self.ack_warned = False
+        self.scan_missing_since = None
         self.next_scan = 0.0
         self.idle_since = self.reset_at = self.limit_seen_at = None
         self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
+        campaign_id = self.cfg.get("campaign_id", "").strip()
+        if campaign_id and not self.cfg.get("dry_run"):
+            try:
+                self.campaign_claim = claim_named_mutex("ClineAutoResumeCampaign:" + campaign_key(campaign_id))
+                if not self.campaign_claim:
+                    raise BudgetBlocked("Campaign already held by another watcher")
+                self.campaign = CampaignBudget(CAMPAIGN_PATH, campaign_id)
+                saved = self.campaign.begin(self.cfg["max_run_minutes"], self.cfg["goal_max_sends"], self.cfg["max_handovers"])
+                self.goal_sends = saved["sends"]
+                self.goal_sent = self.goal_sends > 0
+                self.handover_count = saved["handovers"]
+                self.run_deadline = min(self.run_deadline, time.monotonic() + max(0, saved["deadline"] - time.time()))
+                self.log("Durable campaign: %d sends used; %d seconds remaining." % (self.goal_sends, max(0, int(self.run_deadline-time.monotonic()))))
+            except Exception as exc:
+                self.log("Campaign start blocked: %s" % (str(exc) if isinstance(exc, BudgetBlocked) else type(exc).__name__), "warn")
+                self._stop_watching()
+                return
         self.log("Run settings: %d min, idle %ds, scan %ds, max %d sends; dry run %s." % (
             self.cfg["max_run_minutes"], self.cfg["idle_quiet_s"], self.cfg["scan_interval_s"],
             self.cfg["goal_max_sends"], "ON" if self.cfg["dry_run"] else "OFF"))
@@ -1210,15 +1271,31 @@ class MonitorWorker(threading.Thread):
     def release_claim(self):
         release_claim(self.claim)
         self.claim = None
+        release_claim(self.campaign_claim)
+        self.campaign_claim = None
+        self.campaign = None
+        self.campaign_pending = False
+
+    def _reserve_campaign_send(self):
+        if self.campaign is not None:
+            self.goal_sends = self.campaign.reserve()
+            self.campaign_pending = True
+
+    def _settle_campaign_send(self, no_write=False):
+        if self.campaign is not None and self.campaign_pending:
+            self.goal_sends = self.campaign.settle(no_write=no_write)
+            self.campaign_pending = False
 
     def run(self):
         import uiautomation as auto
         with auto.UIAutomationInitializerInThread():
             auto.SetGlobalSearchTimeout(3)
             while not self._stop_event.is_set():
+                self.heartbeat()
                 try:
                     self._process_commands()
                     self._tick()
+                    self.heartbeat()
                 except Exception as exc:
                     self.log(f"Monitor error: {exc!r}", "bad")
                     time.sleep(2)
@@ -1244,10 +1321,21 @@ class MonitorWorker(threading.Thread):
 
     def _scan(self):
         """One read-decide-act pass over the watched window."""
-        root = self.ui.snapshot()
-        doc = self.ui.webview_root(root)
+        try:
+            root = self.ui.snapshot()
+            doc = self.ui.webview_root(root)
+        except Exception:
+            doc = None
         if doc is None:
+            if self.scan_missing_since is None:
+                self.scan_missing_since = time.monotonic()
+                self.log("Accessibility unavailable; observing only until the selected host is readable.", "warn")
+            self.idle_since = None
+            self.emit("status", dict(action="scan_missing", busy=False, limit=None, reset=None))
             return
+        if self.scan_missing_since is not None:
+            self.log("Accessibility recovered after %ds." % (time.monotonic() - self.scan_missing_since))
+            self.scan_missing_since = None
         state = read_state(doc, self.cfg.get("goal_done_marker"))
         tail = last_assistant_text(doc, state.prompt) if state.prompt is not None else ""
         state = refine_state(state, tail, self.cfg.get("goal_done_marker"))
@@ -1260,8 +1348,10 @@ class MonitorWorker(threading.Thread):
             return
         if self.pending_send:
             if self.pending_since is not None and time.monotonic() - self.pending_since >= self.cfg.get("send_ack_timeout_s", 120):
-                self.log("Continuation acknowledgement timed out; inspect the chat before restarting.", "warn")
-                self._stop_watching()
+                if not self.ack_warned:
+                    self.log("Acknowledgement delayed; observing for late evidence. No replay will be attempted.", "warn")
+                    self.ack_warned = True
+                self.emit("status", dict(action="ack_pending", busy=False, limit=None, reset=None))
             return
         self.emit("status", dict(
             action=action, busy=state.busy, limit=state.limit_phrase,
@@ -1280,6 +1370,14 @@ class MonitorWorker(threading.Thread):
             return
         if state.busy:
             return
+        if self.focus_paused:
+            if user32.GetForegroundWindow() != self.hwnd or self.guard.user_busy():
+                self.emit("status", dict(action="focus_paused", busy=False, limit=None, reset=None))
+                return
+            self.focus_paused = False
+            self.focus_deferrals = 0
+            self.focus_retry_at = time.monotonic()
+            self.idle_since = None
         if state.context_phrase and not state.limit_phrase and not state.approve:
             if self.cfg.get("auto_handover") and not self.handover_active:
                 self._handover(state)
@@ -1345,6 +1443,16 @@ class MonitorWorker(threading.Thread):
 
     def _handle_send(self, state):
         now = time.monotonic()
+        if self.focus_paused:
+            if user32.GetForegroundWindow() != self.hwnd or self.guard.user_busy():
+                self.idle_since = None
+                self.emit("status", dict(action="focus_paused", busy=False, limit=None, reset=None))
+                return
+            self.focus_paused = False
+            self.focus_deferrals = 0
+            self.focus_retry_at = now
+            self.idle_since = None
+            self.log("Selected host foreground restored; restarting idle timer.")
         if self.idle_since is None:
             self.idle_since = now
         quiet_s = self.cfg.get("idle_quiet_s", 180)
@@ -1378,7 +1486,11 @@ class MonitorWorker(threading.Thread):
         self._send_message()
 
     def _send_message(self):
-        if time.monotonic() < self.focus_retry_at:
+        if self.goal_sends >= self.cfg.get("goal_max_sends", 30) or (self.run_deadline is not None and time.monotonic() >= self.run_deadline):
+            self.log("Send budget or deadline reached; no continuation sent.", "warn")
+            self._stop_watching()
+            return False
+        if self.focus_paused or time.monotonic() < self.focus_retry_at:
             return False
         try:
             root = self.ui.snapshot()
@@ -1396,29 +1508,44 @@ class MonitorWorker(threading.Thread):
                            % (self.cfg["goal"],
                               self.cfg.get("goal_done_marker", "GOAL REACHED"), message))
             if not self.cfg.get("dry_run"):
+                self._reserve_campaign_send()
                 self.pending_tail = last_assistant_text(doc, state.prompt)
                 self.goal_acknowledged = False
                 self.pending_since = time.monotonic()
+                self.ack_warned = False
                 self.pending_send = True
             self.ui.send(state.prompt, message)
             self.focus_deferrals = 0
             self.focus_retry_at = 0.0
             self.goal_sent = True
-            self.goal_sends += 1
+            if self.campaign is None:
+                self.goal_sends += 1
             self.idle_since = None
             self.retry_count = 0
             self.emit("status", dict(action="sent", busy=False, limit=None, reset=None))
             self.log("Message sent (%d under the current goal)." % self.goal_sends)
             return True
+        except BudgetBlocked as exc:
+            self.log("Campaign blocked: %s" % exc, "warn")
+            self._stop_watching()
+            return False
         except BeforeWriteDeferred as exc:
+            try:
+                self._settle_campaign_send(no_write=True)
+            except Exception:
+                self.log("Could not release durable send reservation; inspect before restarting.", "warn")
+                self._stop_watching()
+                return False
             self.pending_send = False
             self.pending_since = None
             self.focus_deferrals += 1
             self.focus_retry_at = time.monotonic() + 15
             self.log("Send deferred before writing (%d/3): %s" % (self.focus_deferrals, exc), "warn")
             if self.focus_deferrals >= 3:
-                self.log("Focus retry cap reached; select the intended chat and restart.", "warn")
-                self._stop_watching()
+                self.log("Focus retry cap reached; monitoring paused until selected host is foreground and input is quiet.", "warn")
+                self.focus_paused = True
+                self.idle_since = None
+                self.emit("status", dict(action="focus_paused", busy=False, limit=None, reset=None))
             else:
                 self.emit("status", dict(action="focus_retry", busy=False, limit=None, reset=None))
             return False
@@ -1426,8 +1553,8 @@ class MonitorWorker(threading.Thread):
             self.log(f"Send failed: {exc}", "warn")
         except Exception as exc:
             self.log(f"Send failed: {exc!r}", "warn")
-        if self.pending_send:
-            self.log("Send outcome uncertain; inspect the composer/session before restarting.", "warn")
+        if self.pending_send or self.campaign_pending or self.campaign is not None:
+            self.log("Send outcome uncertain or campaign storage unavailable; inspect the composer/session before restarting.", "warn")
             self._stop_watching()
             self.emit("status", dict(action="send_uncertain", busy=False, limit=None, reset=None))
         return False
@@ -1465,10 +1592,13 @@ class MonitorWorker(threading.Thread):
                     raise RuntimeError("Hard overflow: configure a sanitized checkpoint before rollover")
                 if self.goal_sends + 2 > self.cfg.get("goal_max_sends", 30):
                     raise RuntimeError("Insufficient send budget for summary and rollover")
-                self.goal_sends += 1
+                self._reserve_campaign_send()
+                if self.campaign is None:
+                    self.goal_sends += 1
                 self.ui.send(st.prompt, self.cfg.get("handover_request_text", ""))
                 deadline = time.monotonic() + self.cfg.get("handover_max_wait_s", 300)
                 while time.monotonic() < deadline and not cancelled():
+                    self.heartbeat()
                     if self._stop_event.wait(1) or cancelled():
                         break
                     doc = self.ui.webview_root(self.ui.snapshot())
@@ -1480,6 +1610,7 @@ class MonitorWorker(threading.Thread):
                     if st.retry or st.resume or st.limit_phrase or st.approve or st.auth_error:
                         break
                     if tail and tail != old_tail and st.handover_ready and not st.busy:
+                        self._settle_campaign_send()
                         handover = tail
                         break
             if cancelled() or not handover:
@@ -1495,12 +1626,16 @@ class MonitorWorker(threading.Thread):
             new_btn = unique_named(doc.walk(), "New session", ("ButtonControl",))
             if new_btn is None:
                 raise RuntimeError("Unique New session button not found")
+            if self.campaign is not None:
+                self.handover_count = self.campaign.reserve_handover()
             self.ui.click(new_btn)
-            self.handover_count += 1
+            if self.campaign is None:
+                self.handover_count += 1
             deadline = time.monotonic() + self.cfg.get("new_session_wait_s", 20)
             fresh = None
             consecutive = 0
             while time.monotonic() < deadline and not cancelled():
+                self.heartbeat()
                 if self._stop_event.wait(0.5) or cancelled():
                     break
                 candidate = self.ui.webview_root(self.ui.snapshot())
@@ -1527,7 +1662,9 @@ class MonitorWorker(threading.Thread):
             self.pending_since = time.monotonic()
             self.pending_send = True
             self.goal_acknowledged = False
-            self.goal_sends += 1
+            self._reserve_campaign_send()
+            if self.campaign is None:
+                self.goal_sends += 1
             self.ui.send(fresh.prompt, message)
             self.goal_sent = True
             self.idle_since = None
@@ -1545,8 +1682,12 @@ class MonitorWorker(threading.Thread):
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
         if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error or (tail and tail != self.pending_tail)):
+            self._settle_campaign_send()
             self.pending_send = False
             self.pending_since = None
+            if self.ack_warned:
+                self.log("Delayed continuation acknowledgement observed; resuming monitoring.")
+            self.ack_warned = False
             self.goal_acknowledged = bool(tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase))
         elif self.goal_sent and tail and tail != self.pending_tail and not (state.retry or state.limit_phrase or state.context_phrase):
             self.goal_acknowledged = True
@@ -1721,6 +1862,13 @@ class App(tk.Tk):
             if value is None:
                 return
             timing[key] = value
+        campaign_id = simpledialog.askstring("Durable campaign ID", "Optional unique campaign ID. Reuse only for the same inspected chat and goal. Blank = per-run limits. An uncertain send blocks restart.", parent=self, initialvalue=self.cfg["campaign_id"])
+        if campaign_id is None:
+            return
+        campaign_id = campaign_id.strip()
+        if len(campaign_id) > 128:
+            messagebox.showerror("Campaign ID", "Use at most 128 characters.", parent=self)
+            return
         labels = simpledialog.askstring("Model fallback", "Exact UIA picker labels, comma separated (current model first). Leave empty to disable:",
                                         initialvalue=", ".join(self.cfg["model_fallback_labels"]), parent=self)
         if labels is None:
@@ -1740,7 +1888,7 @@ class App(tk.Tk):
         if checkpoint and not read_checkpoint(checkpoint):
             messagebox.showerror("Checkpoint unavailable", "Select an existing, nonempty UTF-8 sanitized checkpoint (at most 24,000 bytes). No changes were saved.", parent=self)
             return
-        payload = {**timing, "handover_checkpoint_path": checkpoint,
+        payload = {**timing, "campaign_id": campaign_id, "handover_checkpoint_path": checkpoint,
                    "max_run_minutes": minutes, "model_fallback_labels": models,
                    "auto_model_switch": enable, "freeinference_daily_reset": free}
         if not checkpoint:
@@ -1752,6 +1900,9 @@ class App(tk.Tk):
             button.configure(text=("ON  | " if self.option_vars[key].get() else "OFF | ") + self.option_labels[key])
 
     def _start_selected(self):
+        if self.worker.watchdog_latched:
+            self.status_var.set("Watcher stalled — close and reopen after inspecting the chat.")
+            return
         index = self.window_box.current()
         if not 0 <= index < len(self.windows):
             self.status_var.set("Select a real Cline host and refresh if needed.")
@@ -1813,6 +1964,11 @@ class App(tk.Tk):
                     self.worker.log(data, "warn")
         except queue.Empty:
             pass
+        stalled = self.worker.check_heartbeat()
+        if stalled:
+            self.status_var.set("UI Automation stalled — actions disabled. Inspect chat, then reopen.")
+        if hasattr(self, "supervisor_heartbeat"):
+            self.supervisor_heartbeat.write("stalled" if stalled else "alive")
         self.after(200, self._poll)
 
     def _show_status(self, info):
@@ -1826,6 +1982,9 @@ class App(tk.Tk):
             "send": "Task idle — will send the continue message.",
             "sent": "Message sent — watching for the next state.",
             "focus_retry": "Focus not verified; no text sent. Retrying within limit.",
+            "focus_paused": "Paused for focus — select the intended chat and leave it foreground.",
+            "ack_pending": "Waiting for delayed send evidence — no duplicate continuation.",
+            "scan_missing": "Accessibility unavailable — observing only.",
             "stopped": "IDLE — watcher stopped.",
             "send_uncertain": "STOPPED — inspect composer before restarting.",
             "goal_done": "GOAL REACHED — stopped watching.",
@@ -1840,6 +1999,8 @@ class App(tk.Tk):
             self.clock_var.set("")
 
     def on_close(self):
+        if hasattr(self, "supervisor_heartbeat"):
+            self.supervisor_heartbeat.write("closing", force=True)
         if self.resources is not None:
             self.resources.shutdown()
         self.worker.shutdown()
@@ -1879,6 +2040,8 @@ def save_config(cfg, path=None):
 def main():
     cfg = load_config()
     app = App(cfg)
+    app.supervisor_heartbeat = HeartbeatWriter.from_environment()
+    app.supervisor_heartbeat.write("alive", force=True)
     app.protocol("WM_DELETE_WINDOW", app.on_close)
     app.after(100, app.refresh_windows)
     app.mainloop()
