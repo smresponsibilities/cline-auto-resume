@@ -246,3 +246,54 @@ test('queued prompt event during preflight blocks disposable dispatch',async()=>
   assert.equal(writes,0);assert.equal(j.inspect('test'),undefined);
  }finally{j.close();}
 });
+
+import { recoverReadOnly } from './native-recovery.mjs';
+test('read-only recovery reconnects after transient failure, reconciles pending, and never sends',async()=>{
+ const store=new NativeCampaignStore(':memory:');let connects=0,disposals=0,writes=0;
+ try{
+  prepare(store);store.reserve({id:'night',owner:'owner-1',sessionId:'session-1',goal:'fixture goal',operation:'op-recovery',prompt:'synthetic',expectedSends:0,now:200});
+  const connect=async()=>{
+   const n=++connects;
+   return {async get(sessionId){if(n===1)throw Object.assign(Error('transport'),{code:'ECONNRESET'});return {sessionId,status:'idle'};},
+    async readMessages(){return [{role:'user',content:'synthetic'}];},
+    async dispose(){disposals++;},async send(){writes++;}};
+  };
+  const result=await recoverReadOnly({connect,store,id:'night',sessionId:'session-1',sleep:async()=>{},random:()=>0.5});
+  assert.equal(result.state,'pending_review');assert.equal(result.attempts,2);
+  assert.equal(result.evidence.matches,1);assert.equal(store.inspect('night').pending,'op-recovery');
+  assert.equal(connects,2);assert.equal(disposals,2);assert.equal(writes,0);
+ }finally{store.close();}
+});
+test('native recovery refuses wrong identity, auth failure and unconfirmed disposal',async()=>{
+ const store=new NativeCampaignStore(':memory:');let connects=0;
+ try{
+  prepare(store);
+  const args={store,id:'night',sessionId:'session-1',sleep:async()=>{}};
+  await assert.rejects(recoverReadOnly({...args,sessionId:'wrong',connect:async()=>{connects++;}}),/session_mismatch/);
+  assert.equal(connects,0);
+  await assert.rejects(recoverReadOnly({...args,connect:async()=>{connects++;throw Object.assign(Error('auth'),{code:'UNAUTHORIZED'});}}),/auth/);
+  assert.equal(connects,1);
+  await assert.rejects(recoverReadOnly({...args,connect:async()=>{connects++;return {async get(){throw Object.assign(Error('network'),{code:'ECONNRESET'});},async readMessages(){return [];},async dispose(){throw Error('not closed');}};}}),/disposal_unconfirmed/);
+  assert.equal(connects,2);
+ }finally{store.close();}
+});
+test('native recovery stops after connection timeout and operator cancellation',async()=>{
+ const store=new NativeCampaignStore(':memory:');let connects=0;
+ try{
+  prepare(store);
+  await assert.rejects(recoverReadOnly({store,id:'night',sessionId:'session-1',timeoutMs:20,totalMs:200,connect:()=>{connects++;return new Promise(()=>{});}}),/connection_unconfirmed/);
+  assert.equal(connects,1);
+  const controller=new AbortController();controller.abort();
+  await assert.rejects(recoverReadOnly({store,id:'night',sessionId:'session-1',signal:controller.signal,connect:async()=>{connects++;}}),/operator_stop/);
+  assert.equal(connects,1);
+ }finally{store.close();}
+});
+test('read-only recovery detects campaign mutation while connected',async()=>{
+ const store=new NativeCampaignStore(':memory:');let disposals=0;
+ try{
+  prepare(store);
+  const connect=async()=>({async get(sessionId){store.stop('night');return {sessionId,status:'idle'};},async readMessages(){return [];},async dispose(){disposals++;}});
+  await assert.rejects(recoverReadOnly({store,id:'night',sessionId:'session-1',connect}),/operator_stop/);
+  assert.equal(disposals,1);
+ }finally{store.close();}
+});
