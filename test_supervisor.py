@@ -1,8 +1,9 @@
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
-from supervisor import HeartbeatWriter, read_heartbeat, restart_decision
+from supervisor import HeartbeatWriter, read_heartbeat, restart_decision, RestartBudget, supervisor_owner, restart_delay
 
 class SupervisorTests(unittest.TestCase):
     def test_decisions(self):
@@ -31,5 +32,29 @@ class SupervisorTests(unittest.TestCase):
             self.assertIsNone(read_heartbeat(path,"token",os.getpid(),1))
             path.write_text("{oops",encoding="utf-8")
             self.assertIsNone(read_heartbeat(path,"token",os.getpid(),1))
+    def test_durable_restart_budget_and_clock_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"budget.sqlite"
+            for now in (100,101,102):
+                self.assertTrue(RestartBudget(path,clock=lambda:now).reserve())
+            self.assertFalse(RestartBudget(path,clock=lambda:103).reserve())
+            self.assertFalse(RestartBudget(path,clock=lambda:99).reserve())
+            self.assertTrue(RestartBudget(path,clock=lambda:1901).reserve())
+    def test_supervisor_exclusive_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"owner.sqlite"
+            with supervisor_owner(path):
+                with self.assertRaises(sqlite3.OperationalError):
+                    with supervisor_owner(path):
+                        self.fail("second supervisor acquired ownership")
+            with supervisor_owner(path):
+                pass
+    def test_bounded_exponential_jitter(self):
+        self.assertEqual(restart_delay(0,0),4)
+        self.assertEqual(restart_delay(1,0.5),10)
+        self.assertEqual(restart_delay(2,1),24)
+        self.assertEqual(restart_delay(99,1),30)
+        with self.assertRaises(ValueError):
+            restart_delay(-1,0.5)
 if __name__ == "__main__":
     unittest.main()
