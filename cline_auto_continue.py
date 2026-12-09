@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from tkinter import ttk, messagebox, simpledialog
 from resource_monitor import ResourceMonitor
 from campaign_budget import CampaignBudget, BudgetBlocked, campaign_key
+from supervisor import HeartbeatWriter
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "cline_auto_continue_config.json")
@@ -1186,7 +1187,7 @@ class MonitorWorker(threading.Thread):
                 self._stop_watching()
                 self.log("Stopped watching.")
             elif name == "config":
-                if self.state != self.IDLE and self.campaign is not None and (payload.get("campaign_id", self.cfg["campaign_id"]) != self.cfg["campaign_id"] or payload.get("dry_run", self.cfg["dry_run"]) != self.cfg["dry_run"]):
+                if self.state != self.IDLE and (self.cfg.get("campaign_id") or payload.get("campaign_id")) and (payload.get("campaign_id", self.cfg["campaign_id"]) != self.cfg["campaign_id"] or payload.get("dry_run", self.cfg["dry_run"]) != self.cfg["dry_run"]):
                     self._stop_watching()
                     self.log("Campaign/dry-run change stopped the watcher; restart explicitly.", "warn")
                 self.cfg.update(payload)
@@ -1963,8 +1964,11 @@ class App(tk.Tk):
                     self.worker.log(data, "warn")
         except queue.Empty:
             pass
-        if self.worker.check_heartbeat():
+        stalled = self.worker.check_heartbeat()
+        if stalled:
             self.status_var.set("UI Automation stalled — actions disabled. Inspect chat, then reopen.")
+        if hasattr(self, "supervisor_heartbeat"):
+            self.supervisor_heartbeat.write("stalled" if stalled else "alive")
         self.after(200, self._poll)
 
     def _show_status(self, info):
@@ -1995,6 +1999,8 @@ class App(tk.Tk):
             self.clock_var.set("")
 
     def on_close(self):
+        if hasattr(self, "supervisor_heartbeat"):
+            self.supervisor_heartbeat.write("closing", force=True)
         if self.resources is not None:
             self.resources.shutdown()
         self.worker.shutdown()
@@ -2034,6 +2040,8 @@ def save_config(cfg, path=None):
 def main():
     cfg = load_config()
     app = App(cfg)
+    app.supervisor_heartbeat = HeartbeatWriter.from_environment()
+    app.supervisor_heartbeat.write("alive", force=True)
     app.protocol("WM_DELETE_WINDOW", app.on_close)
     app.after(100, app.refresh_windows)
     app.mainloop()

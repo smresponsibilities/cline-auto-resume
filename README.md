@@ -168,3 +168,11 @@ The Tk panel independently checks the COM worker heartbeat. If a monitored worke
 ### Optional persistent campaign limits
 
 In Night / model settings enter an operator-chosen unique campaign ID, then use the same ID only for the same inspected chat and goal. Blank preserves the existing per-run mode. Live runs store a hash, fixed deadline, caps, counts and a pending flag in `cline_campaign_budget.sqlite` (ignored by Git). Dry runs do not consume it. Restart does not replenish the original allowance. The watcher records intent before sending, refunds only a proven pre-write deferral, and leaves uncertain sends blocked. Do not delete the database or choose a new ID to work around an ambiguous send. If blocked, inspect the chat and keep it stopped; no automatic replay is provided. This is a campaign mutex and budget, not a native conversation lock; the operator must select the same intended chat after restart. Handover also consumes durable allowance. A wall-clock rollback blocks the budget. The manual Resume button obeys the runtime and send cap too.
+
+### Opt-in external panel watchdog
+
+Run `run_supervised.bat` instead of `run.bat` after closing the existing panel. The supervisor watches a private, token-bound heartbeat and restarts only its own Python panel process at most three times, with bounded backoff. A normal Close ends supervision. It never terminates Cline, never sends input and reopens **idle**. Inspect any draft, pending send, and intended chat before pressing Start. This deliberately does not auto-rearm after a freeze.
+
+### Native Cline identity compatibility probe
+
+The official Cline SDK documents `ClineCore.create({backendMode:'hub'})`, `get(sessionId)` and `send({sessionId,prompt})`. See https://github.com/cline/cline/blob/main/docs/sdk/reference/cline-core.mdx. The optional `tools/native-session-probe.mjs --session-id ID` checks an explicitly selected disposable session via an already installed `@cline/sdk`; it prints a hash, not session contents, and does not send. No dependency is installed automatically. Actual installed SDK compatibility, shared desktop session visibility and terminal event handling need local canaries before a native sender can replace UI Automation.

@@ -15,7 +15,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m compileall -q cline_auto_continue.py test_cline.py tools
       - run: python test_cline.py
-      - run: python -m unittest -v test_campaign_budget
+      - run: python -m unittest -v test_campaign_budget test_supervisor
 
       - run: python -m unittest -v test_resource_monitor
       - run: python resource_monitor.py
