@@ -137,6 +137,7 @@ class ResourceMonitor(threading.Thread):
         if self.stop_event.is_set():
             return
         self.emit("resources", (text, low))
+        self.emit("ram_sample", (sample.free_mib if sample is not None else None, low))
         if sample is None:
             details = "Memory breakdown unavailable"
         else:
