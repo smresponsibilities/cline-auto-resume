@@ -167,5 +167,10 @@ When `headless_attach` is active, `_run_headless_process` persists `_last_headle
   - **Cline** (`cline_auto_continue_config.json`, `host_mode: "cline"`, `project_name: "Jobscraper-next"`, `headless_attach: true`): watches `Cline Desktop` / `VS Code` windows or attaches headlessly via `cline-cli.exe`, displaying `Headless CLI (<workspace>)` in the dropdown when no GUI host window is open.
   - **Dots (1 Dot · 20m)** (`chatgpt_dots_config.json`, `host_mode: "chatgpt"`, `chatgpt_unlimited: true`, `idle_quiet_s: 1200`): watches 1 ChatGPT Desktop or OpenAI Dot browser window on a 20-minute cadence without touching `Jobscraper-next`.
 - Both `run.bat` and `run-chatgpt-dots.bat` launch this unified two-tab app bound to `Jobscraper-next` (`run-chatgpt-dots.bat` focuses Tab 2 via `--tab dots` while keeping Tab 1 auto-started on Cline).
-- **Night Mode** spawns a single-mutex out-of-process `--night-guardian` that persists `night_mode_state.json` and auto-relaunches crashed UI/workers via `--night-resume` until explicitly stopped.
+- **Night Mode** spawns a single-mutex out-of-process `--night-guardian` that persists `night_mode_state.json` and auto-relaunches crashed UI/workers via `--night-resume` until explicitly stopped; Night Repair clears `expected_active` when ChatGPT/Dots stops intentionally on quota/limit (`stop_on_limit`).
+- **App Launch Controls, Handover Cadence & Quota Stop**:
+  - The UI provides **Open Cline**, **Open ChatGPT/Dot**, and **Close Apps** buttons backed by scoped process helpers in `cline_auto_continue.py`.
+  - `handover_after_sends` (default `0`; set to `5` in `cline_auto_continue_config.json`) rotates Cline into a fresh chat every N sends to avoid context bloat.
+  - `stop_on_limit` (default `false`; set to `true` in `chatgpt_dots_config.json`) cleanly stops the ChatGPT/Dots watcher on quota/limit detection instead of waiting indefinitely.
+  - Covered by `py test_cline.py`, `py test_chatgpt_dots.py`, `py test_two_tabs_and_night_mode.py`, and `py -m unittest discover -s . -p "test_*.py"`.
 
