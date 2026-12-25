@@ -394,6 +394,13 @@ class DotsPanel:
         tk.Button(btn_row, text="Save Dot Config", width=14, bg="#1d4d6b", fg="white",
                   command=lambda: self._save_ui(lane, idle_var)).pack(side="left")
 
+        app_row = tk.Frame(self.parent, bg=dark_bg)
+        app_row.pack(fill="x", padx=10, pady=(0, 4))
+        tk.Button(app_row, text="Open ChatGPT/Dot", bg="#1d4d6b", fg="white",
+                  command=lambda: getattr(self.app, "_open_chatgpt_clicked", self.mod.launch_chatgpt_or_dots_app)()).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        tk.Button(app_row, text="Close Apps", bg="#5a2323", fg="white",
+                  command=lambda: getattr(self.app, "_close_apps_clicked", lambda: self.mod.close_automation_apps())()).pack(side="left", fill="x", expand=True)
+
         tk.Label(self.parent, text="Dot Goal (sent on first turn):", bg=dark_bg, fg=dark_fg).pack(anchor="w", padx=10, pady=(6, 2))
         self.dot_goal_var = tk.StringVar(value=lane.cfg.get("goal", ""))
         tk.Entry(self.parent, textvariable=self.dot_goal_var, bg="#2b2d31", fg=dark_fg,
@@ -515,13 +522,15 @@ class DotsPanel:
                     self.app._append_log(f"[Dot] {line}")
                 elif kind == "status":
                     action = data.get("action", "observe")
+                    if action == "stopped" and lane.last_action == "limit_stopped":
+                        continue
                     lane.last_action = action
                     lim = f" ({data['limit'][:45]})" if data.get("limit") else ""
                     item["status_var"].set(f"{action.upper()}{lim}")
-                    if action == "goal_done":
+                    if action in ("goal_done", "limit_stopped"):
                         lane.expected_active = False
             if night_mode and lane.expected_active and not lane.user_stopped and lane.worker.state == lane.worker.IDLE:
-                if lane.last_action not in ("goal_done", "send_uncertain"):
+                if lane.last_action not in ("goal_done", "send_uncertain", "limit_stopped"):
                     if lane.repair_scheduled_at <= 0.0:
                         lane.repair_scheduled_at = now + 8.0
                         item["status_var"].set("NIGHT-REPAIR — restarting in 8s...")

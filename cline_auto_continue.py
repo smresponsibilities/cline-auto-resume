@@ -85,6 +85,7 @@ DEFAULT_CONFIG = {
     "pause_on_low_ram": False,
     "resume_free_ram_mib": 1500,
     "max_unknown_limit_minutes": 30,
+    "stop_on_limit": False,
     "send_ack_timeout_s": 120,
     "freeinference_daily_reset": False,
     "model_fallback_labels": [],
@@ -98,6 +99,7 @@ DEFAULT_CONFIG = {
     "goal_max_sends": 30,         # safety cap on continue messages per chat
     "auto_handover": False,
     "handover_context_pct": 75,
+    "handover_after_sends": 0,
     "prefer_fresh_handover": True,
     "max_busy_minutes": 0,
     "max_concurrent_watchers": 2,
@@ -157,6 +159,7 @@ CHATGPT_DOTS_PRESET = {
     "chatgpt_unlimited": True,
     "unlimited_mode": True,
     "watch_browser_chatgpt": True,
+    "stop_on_limit": True,
     "freeinference_daily_reset": False,
     "headless_attach": False,
     "auto_handover": False,
@@ -521,6 +524,110 @@ def is_unlimited_mode(cfg, host_kind="cline"):
     if cfg.get("unlimited_mode"):
         return True
     return host_kind == "chatgpt" and bool(cfg.get("chatgpt_unlimited", True))
+
+
+CLINE_DESKTOP_EXE = r"D:\Cline\cline-app.exe"
+CHATGPT_APP_AUMID = "OpenAI.Codex_2p2nqsd0c76g0!App"
+CLINE_APP_AUMID = "bot.cline.app"
+
+
+def launch_cline_app(workspace_dir=r"D:\Jobscraper-next", spawner=None):
+    """Launch Cline Desktop (or VS Code fallback) scoped to workspace_dir without blocking."""
+    ws = str(workspace_dir or r"D:\Jobscraper-next").strip() or r"D:\Jobscraper-next"
+    exe = CLINE_DESKTOP_EXE if os.path.exists(CLINE_DESKTOP_EXE) else (shutil.which("cline-app.exe") or shutil.which("Code.exe") or "")
+    if spawner is not None:
+        return spawner("cline", exe, ws)
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    if exe:
+        subprocess.Popen([exe, ws], creationflags=flags, close_fds=True)
+        return True, f"Launched {os.path.basename(exe)} on {ws}"
+    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{CLINE_APP_AUMID}"], creationflags=flags, close_fds=True)
+    return True, "Launched Cline app via shell:AppsFolder"
+
+
+def launch_chatgpt_or_dots_app(spawner=None):
+    """Launch ChatGPT / Dots Desktop app (fallback https://chatgpt.com)."""
+    if spawner is not None:
+        return spawner("chatgpt", CHATGPT_APP_AUMID, "https://chatgpt.com")
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{CHATGPT_APP_AUMID}"], creationflags=flags, close_fds=True)
+        return True, "Launched ChatGPT / Dots desktop app"
+    except Exception:
+        if hasattr(os, "startfile"):
+            os.startfile("https://chatgpt.com")
+            return True, "Opened https://chatgpt.com"
+        return False, "Could not launch ChatGPT / Dots"
+
+
+def _default_ps_process_lister():
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    cmd = [
+        "powershell.exe", "-NoProfile", "-Command",
+        "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, creationflags=no_win)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    data = json.loads(proc.stdout)
+    return data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+
+
+def _default_pid_killer(pid):
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True, text=True, timeout=8, creationflags=no_win)
+    return proc.returncode == 0
+
+
+def close_automation_apps(workspace_dir=r"D:\Jobscraper-next", process_lister=None, pid_killer=None):
+    """Stop automation keepalive, Chrome 9333 manual-cu-profile, and workspace-scoped Cline processes (never personal Chrome or Earlier)."""
+    ws = str(workspace_dir or r"D:\Jobscraper-next").strip() or r"D:\Jobscraper-next"
+    ws_base = os.path.basename(os.path.normpath(ws)).casefold() or "jobscraper-next"
+    out_dir = os.path.join(ws, "out")
+    stop_flag_written = False
+    if os.path.isdir(out_dir):
+        try:
+            with open(os.path.join(out_dir, "overnight-keepalive.stop"), "w", encoding="utf-8") as fh:
+                fh.write("stopped\n")
+            stop_flag_written = True
+        except Exception:
+            pass
+    lister = process_lister or _default_ps_process_lister
+    killer = pid_killer or _default_pid_killer
+    procs = []
+    try:
+        procs = lister() or []
+    except Exception:
+        procs = []
+    own_pid = os.getpid()
+    terminated = []
+    for p in procs:
+        try:
+            pid = int(p.get("ProcessId") or 0)
+        except Exception:
+            continue
+        if pid <= 0 or pid == own_pid:
+            continue
+        name = str(p.get("Name") or "").strip().casefold()
+        cmd = str(p.get("CommandLine") or "").strip().casefold()
+        if "earlier" in cmd or "antigravity" in name or "antigravity" in cmd:
+            continue
+        match_label = None
+        if name == "chrome.exe" and "manual-cu-profile" in cmd:
+            match_label = "chrome-9333"
+        elif name in ("powershell.exe", "pwsh.exe") and any(k in cmd for k in ("overnight-keepalive.ps1", "ensure-cline-auto-resume.ps1", "night-guardian")):
+            match_label = "keepalive-ps"
+        elif name in ("cline-cli.exe", "cline-app.exe") and ws_base in cmd:
+            match_label = name
+        elif name == "node.exe" and any(k in cmd for k in ("cu-run-batch", "cu-fill", "cu-inspect")):
+            match_label = "node-cu"
+        if match_label:
+            try:
+                if killer(pid):
+                    terminated.append((pid, match_label))
+            except Exception:
+                pass
+    return {"stop_flag_written": stop_flag_written, "terminated": terminated}
 
 
 def window_class_name(hwnd):
@@ -1122,6 +1229,8 @@ STOP_NAMES = {"stop", "cancel", "pause", "stop task"}
 LIMIT_PHRASES = re.compile(
     r"(rate limit(?:ing)? (?:is )?(?:active|reached)|usage limit (?:reached|exceeded)|"
     r"(?:reached|hit|exceeded) (?:your |the )?(?:usage|daily(?:\s+\w+)?|free|weekly|monthly) limit|"
+    r"(?:monthly|weekly|daily|hour(?:ly)?)?\s*(?:dots?|tasks?|deep\s+research|agent|messages?)\s+(?:usage\s+)?limit\s*(?:reached|exceeded)?|"
+    r"out\s+of\s+(?:dots|tasks|messages|usage)|reached\s+(?:the\s+)?maximum\s+(?:limit|usage)|"
     r"credit balance is too low|insufficient (?:credits|balance)|"
     r"(?:daily cost quota|daily quota|quota) (?:exceeded|exhausted)|daily_quota_exceeded|429\s*[:\-]?\s*too many requests)", re.I)
 
@@ -2103,6 +2212,7 @@ class MonitorWorker(threading.Thread):
         self.retry_wait_until = 0.0
         self.next_scan = 0.0
         self.goal_sends = 0
+        self.chat_sends = 0
         self.goal_sent = False
         self.handover_active = False
         self.handover_attempts = 0
@@ -2370,6 +2480,7 @@ class MonitorWorker(threading.Thread):
         self.limit_phrase = self.limit_reset = None
         self.retry_count = 0
         self.network_retry_count = 0
+        self.chat_sends = 0
         self._stop_headless_proc()
         self._release_slot()
         try:
@@ -2447,6 +2558,7 @@ class MonitorWorker(threading.Thread):
             self.log("Another copy of this tool is already watching that window.", "warn")
             return
         self.goal_sends = 0
+        self.chat_sends = 0
         self.goal_sent = False
         self.handover_active = False
         self.handover_attempts = 0
@@ -3061,7 +3173,15 @@ class MonitorWorker(threading.Thread):
             self.idle_since = time.monotonic()
             self._log_headless_throttled("dry_run", f"DRY-RUN: would launch headless cline-cli turn in {ws} ({len(prompt)} chars).", interval_s=30.0)
             return
+        sends_cap = int(self.cfg.get("handover_after_sends", 0) or 0)
+        if sends_cap > 0 and self.chat_sends >= sends_cap:
+            self.log(f"Headless prompt cap ({self.chat_sends}/{sends_cap}) reached; rotating fresh headless context.")
+            self.chat_sends = 0
+            self._last_headless_tail = ""
+            self._stalled_tail_hash = ""
+            self._stalled_tail_repeats = 0
         self.goal_sends += 1
+        self.chat_sends += 1
         self.goal_sent = True
         self.idle_since = None
         self.goal_acknowledged = False
@@ -3276,10 +3396,14 @@ class MonitorWorker(threading.Thread):
             if not self._ram_allows_action():
                 self.emit("status", dict(action="ram_wait", busy=False, limit=f"Free RAM {self.free_ram_mib} MiB — waiting", reset=None))
                 return
-        if state.context_phrase and not state.limit_phrase and not state.approve:
+        sends_cap = int(self.cfg.get("handover_after_sends", 0) or 0)
+        prompt_cap_hit = bool(self.cfg.get("auto_handover") and sends_cap > 0 and self.chat_sends >= sends_cap and not state.busy and not self.pending_send)
+        if (state.context_phrase or prompt_cap_hit) and not state.limit_phrase and not state.approve:
             if self.cfg.get("auto_handover") and not self.handover_active:
                 if time.monotonic() < self.focus_retry_at:
                     return
+                if prompt_cap_hit and not state.context_phrase:
+                    state.context_phrase = f"Prompt cap reached ({self.chat_sends}/{sends_cap} prompts in current chat)"
                 self._handover(state)
             else:
                 self.log("Context exhausted; enable tested handover or recover manually.", "warn")
@@ -3373,6 +3497,12 @@ class MonitorWorker(threading.Thread):
                 self.log(f"Usage/dots limit detected; pausing until {self.reset_at:%Y-%m-%d %H:%M} reset.", "warn")
             else:
                 self.log("Usage/dots limit detected; waiting for cooldown/reset.", "warn")
+        if self.cfg.get("stop_on_limit"):
+            self.log("Quota/limit reached with stop_on_limit enabled; stopping watcher cleanly.", "warn")
+            self.goal_acknowledged = True
+            self.emit("status", dict(action="limit_stopped", busy=False, limit=(state.limit_phrase or "quota reached")[:60], reset=str(self.reset_at) if self.reset_at else None))
+            self._stop_watching()
+            return
         if self.reset_at is None:
             if unlimited:
                 # ChatGPT/Dots unlimited: avoid stopping on ambiguous/quoted limit notices; cool down and retry.
@@ -3499,6 +3629,7 @@ class MonitorWorker(threading.Thread):
             self.focus_retry_at = 0.0
             self.goal_sent = True
             self.goal_sends += 1
+            self.chat_sends += 1
             self.idle_since = None
             self.retry_count = 0
             self.network_retry_count = 0
@@ -3574,6 +3705,9 @@ class MonitorWorker(threading.Thread):
             pct_limit = int(self.cfg.get("handover_context_pct", 0) or 0)
             if pct_limit > 0 and st.context_pct is not None and st.context_pct >= pct_limit and not st.context_phrase:
                 st.context_phrase = f"Context window {st.context_pct}% used (>= {pct_limit}%)"
+            sends_cap = int(self.cfg.get("handover_after_sends", 0) or 0)
+            if sends_cap > 0 and self.chat_sends >= sends_cap and not st.context_phrase:
+                st.context_phrase = f"Prompt cap reached ({self.chat_sends}/{sends_cap} prompts in current chat)"
             if st.busy or st.approve or st.limit_phrase or st.auth_error or not st.context_phrase:
                 raise RuntimeError("Context recovery state changed")
             checkpoint = read_checkpoint(self.cfg.get("handover_checkpoint_path", ""))
@@ -3663,6 +3797,9 @@ class MonitorWorker(threading.Thread):
                     if _retry >= 5 or self._stop_event.wait(2) or cancelled():
                         raise
             self.goal_sent = True
+            self.chat_sends = 0
+            self._stalled_tail_hash = ""
+            self._stalled_tail_repeats = 0
             self.idle_since = None
             self.reset_at = self.limit_seen_at = None
             self.log("Handover sent after two fresh-chat checks; awaiting acknowledgement.")
@@ -3920,6 +4057,15 @@ class App(tk.Tk):
         tk.Button(buttons, text="Resume now…", width=14, bg="#2b2d31", fg=DARK_FG,
                   command=lambda: self.worker.command("send_now")).pack(side="left", padx=4)
 
+        app_buttons = tk.Frame(parent, bg=DARK_BG)
+        app_buttons.pack(fill="x", padx=10, pady=(0, 4))
+        tk.Button(app_buttons, text="Open Cline", bg="#1f3b5c", fg="white",
+                  command=self._open_cline_clicked).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        tk.Button(app_buttons, text="Open ChatGPT/Dot", bg="#1d4d6b", fg="white",
+                  command=self._open_chatgpt_clicked).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        tk.Button(app_buttons, text="Close Apps", bg="#5a2323", fg="white",
+                  command=self._close_apps_clicked).pack(side="left", fill="x", expand=True)
+
         options = tk.LabelFrame(parent, text="Options", bg=DARK_BG, fg=DARK_FG)
         options.pack(fill="x", **pad)
         self.option_vars = {}
@@ -3983,6 +4129,43 @@ class App(tk.Tk):
         self.worker.command("stop")
         if self.night_mode_var.get():
             self._write_night_heartbeat(user_stopped=False)
+
+    def _open_cline_clicked(self):
+        ws = (self.worker._workspace_dir() if hasattr(self, "worker") else "") or self.cfg.get("workspace_dir") or r"D:\Jobscraper-next"
+        try:
+            ok, msg = launch_cline_app(ws)
+            self._append_log(f"[APP] {msg}", "info" if ok else "warn")
+            self.status_var.set(msg)
+            self.after(2500, self.refresh_windows)
+        except Exception as exc:
+            self._append_log(f"[APP] Open Cline failed: {exc}", "warn")
+
+    def _open_chatgpt_clicked(self):
+        try:
+            ok, msg = launch_chatgpt_or_dots_app()
+            self._append_log(f"[APP] {msg}", "info" if ok else "warn")
+            self.status_var.set(msg)
+            self.after(2500, self.refresh_windows)
+        except Exception as exc:
+            self._append_log(f"[APP] Open ChatGPT/Dot failed: {exc}", "warn")
+
+    def _close_apps_clicked(self):
+        if self.worker.state != self.worker.IDLE:
+            self._stop_cline_clicked()
+        if self.dots_panel is not None:
+            try:
+                self.dots_panel.stop_all()
+            except Exception:
+                pass
+        ws = (self.worker._workspace_dir() if hasattr(self, "worker") else "") or self.cfg.get("workspace_dir") or r"D:\Jobscraper-next"
+        try:
+            res = close_automation_apps(ws)
+            cnt = len(res.get("terminated") or [])
+            msg = f"Closed automation apps ({cnt} procs, stop_flag={'Y' if res.get('stop_flag_written') else 'N'})."
+            self._append_log(f"[APP] {msg}")
+            self.status_var.set(msg)
+        except Exception as exc:
+            self._append_log(f"[APP] Close Apps failed: {exc}", "warn")
 
     def _show_run_settings(self):
         unlimited = is_unlimited_mode(self.cfg, "chatgpt" if self.cfg.get("host_mode") == "chatgpt" else "cline")
@@ -4198,9 +4381,12 @@ class App(tk.Tk):
                     if isinstance(data, tuple) and len(data) == 2:
                         self.worker.update_ram(data[0], data[1])
                 elif kind == "status":
-                    self._cline_last_action = data.get("action") or "observe"
-                    if self._cline_last_action == "goal_done":
+                    act = data.get("action") or "observe"
+                    if act in ("goal_done", "limit_stopped"):
                         self._cline_expected_active = False
+                    if act == "stopped" and self._cline_last_action == "limit_stopped":
+                        continue
+                    self._cline_last_action = act
                     self._show_status(data)
                 elif kind == "resources":
                     text, low = data
@@ -4267,6 +4453,7 @@ class App(tk.Tk):
             "headless_wait": "Headless attach armed — waiting cleanly before next turn.",
             "desktop_active": "Background session active in hub — waiting before headless attach.",
             "stopped": "IDLE — watcher stopped.",
+            "limit_stopped": "LIMIT REACHED — stopped cleanly.",
             "send_uncertain": "STOPPED — inspect composer before restarting.",
             "goal_done": "GOAL REACHED — stopped watching.",
         }.get(action, "Watching…")

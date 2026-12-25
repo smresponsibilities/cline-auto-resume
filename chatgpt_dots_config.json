@@ -71,5 +71,6 @@
   "night_repair_cooldown_s": 15,
   "dots_slot_configs": [
     "chatgpt_dots_config.json"
-  ]
+  ],
+  "stop_on_limit": true
 }

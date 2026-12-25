@@ -397,6 +397,64 @@ class TestChatGPTAndDots(unittest.TestCase):
         self.assertEqual(stopped, [True])
         self.assertTrue(any("Refusing mismatched host window" in m for _, m in w_scan._logs))
 
+    def test_dots_stop_on_limit_stops_worker_and_clears_night_expected_active(self):
+        import json
+        self.assertTrue(mod.LIMIT_PHRASES.search("You have reached your monthly dots usage limit."))
+        self.assertTrue(mod.LIMIT_PHRASES.search("Out of dots for this period"))
+
+        base = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(base, "chatgpt_dots_config.json"), "r", encoding="utf-8") as f:
+            dcfg = json.load(f)
+        self.assertTrue(dcfg.get("stop_on_limit"))
+
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "unlimited_mode": True, "stop_on_limit": True})
+        w.limit_seen_at = None
+        w.reset_at = None
+        w.limit_phrase = None
+        w.limit_reset = None
+        w._logs = []
+        w._emits = []
+        w.log = lambda msg, level="info": w._logs.append((level, msg))
+        w.emit = lambda kind, data=None: w._emits.append((kind, data))
+        stopped = []
+        def _fake_stop():
+            stopped.append(True)
+            w.emit("status", {"action": "stopped", "busy": False, "limit": None, "reset": None})
+        w._stop_watching = _fake_stop
+
+        st = mod.WebviewState()
+        st.limit_phrase = "Monthly dots limit reached"
+        w._handle_limit(st)
+        self.assertEqual(stopped, [True])
+        self.assertTrue(w.goal_acknowledged)
+        actions = [d.get("action") for k, d in w._emits if k == "status"]
+        self.assertEqual(actions[0], "limit_stopped")
+
+        # Verify DotsPanel.poll sets expected_active = False on limit_stopped so Night Repair never restarts it
+        import queue as _q
+        import dots_and_night as dn
+        lane = mock.Mock()
+        lane.expected_active = True
+        lane.user_stopped = False
+        lane.last_action = None
+        lane.repair_scheduled_at = 0.0
+        lane.worker = mock.Mock()
+        lane.worker.IDLE = "IDLE"
+        lane.worker.state = "IDLE"
+        lane.worker.out = _q.Queue()
+        lane.worker.out.put(("status", {"action": "limit_stopped", "limit": "Monthly dots limit reached"}))
+        lane.worker.out.put(("status", {"action": "stopped"}))
+
+        panel = dn.DotsPanel.__new__(dn.DotsPanel)
+        status_var = mock.Mock()
+        panel.lane_widgets = [{"lane": lane, "status_var": status_var}]
+        panel.app = mock.Mock()
+        panel.poll(night_mode=True)
+        self.assertFalse(lane.expected_active)
+        self.assertEqual(lane.last_action, "limit_stopped")
+
 
 if __name__ == "__main__":
     unittest.main()
