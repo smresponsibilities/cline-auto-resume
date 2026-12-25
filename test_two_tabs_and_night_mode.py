@@ -196,6 +196,14 @@ class TestTwoTabsSingleDotAndNightMode(unittest.TestCase):
         self.assertEqual(ccfg["max_concurrent_requests"], 2)
         self.assertIn("Supervisor ALREADY handles", ccfg["message"])
 
+    def test_run_chatgpt_dots_bat_keeps_tab1_on_cline_jobscraper(self):
+        base = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(base, "run-chatgpt-dots.bat"), "r", encoding="utf-8") as f:
+            bat = f.read()
+        self.assertIn("--tab dots", bat)
+        self.assertIn("Jobscraper-next", bat)
+        self.assertNotIn("--mode chatgpt", bat)
+
 
 if __name__ == "__main__":
     unittest.main()

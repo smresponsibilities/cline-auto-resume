@@ -4174,6 +4174,9 @@ class App(tk.Tk):
                         self.window_box.current(match)
                     elif len(names) == 1 and not host_mode_mismatch(mode, host_kind_from_label(data[0][1])) and not (proj and host_kind_from_label(data[0][1]) == "chatgpt"):
                         self.window_box.current(0)
+                    elif not names and mode != "chatgpt" and self.worker._headless_ready():
+                        ws_label = os.path.basename(self.worker._workspace_dir() or "") or proj or "cline-cli"
+                        self.window_box.set(f"Headless CLI ({ws_label})")
                     else:
                         self.window_box.set("")
                     if self._autostart_pending and self.worker.state == self.worker.IDLE:

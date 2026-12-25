@@ -37,7 +37,7 @@
   "goal": "Orchestrate max 3 helpers per wave to complete Clickless Semantic/Homerow, Separately (v0.3.1 + M4), OmniScrobbler (PR #80 + E2E + release), and SEO & Distribution (Portfolio #234/#228, BuyPeetal #10 GI 64 25 July 2036, Peetal #17). Never touch Jobscraper-next.",
   "goal_done_marker": "GOAL REACHED",
   "goal_max_sends": 500,
-  "auto_handover": false,
+  "auto_handover": true,
   "handover_context_pct": 0,
   "prefer_fresh_handover": true,
   "max_busy_minutes": 0,
@@ -66,5 +66,10 @@
   "pause_on_user_input": true,
   "foreign_input_quiet_s": 10,
   "chatgpt_dots_max_lanes": 1,
-  "night_mode": false
+  "night_mode": true,
+  "night_repair_grace_s": 35,
+  "night_repair_cooldown_s": 15,
+  "dots_slot_configs": [
+    "chatgpt_dots_config.json"
+  ]
 }
