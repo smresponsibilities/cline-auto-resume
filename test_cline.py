@@ -5,10 +5,20 @@ Run:  py test_cline.py
 """
 
 import datetime as dt
-import sys
 import os
+import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import cline_auto_continue as _cac_log_guard  # noqa: E402
+_TEST_LOG_FD, _TEST_LOG_PATH = tempfile.mkstemp(prefix="cline_test_", suffix=".log")
+os.close(_TEST_LOG_FD)
+_cac_log_guard.LOG_PATH = _TEST_LOG_PATH
+
+_TEST_SLOTS_FD, _TEST_SLOTS_PATH = tempfile.mkstemp(prefix="cline_slots_", suffix=".json")
+os.close(_TEST_SLOTS_FD)
+_cac_log_guard._SLOT_GATE = _cac_log_guard._ConcurrentSlotGate(_TEST_SLOTS_PATH)
 
 from cline_auto_continue import (DEFAULT_CONFIG, Node, decide_action,          # noqa: E402
                                  detect_limit_notice, find_prompt, parse_reset_time,
@@ -486,6 +496,499 @@ w.state, w.claim = w.MONITORING, object()
 w.ui = SendFixture(None)
 w.focus_deferrals = 2
 check("successful send resets focus retries", w._send_message() and w.focus_deferrals == 0 and w.goal_sends == 1)
+
+# UserBusyDeferred waits for idle/draft without burning focus retries.
+from cline_auto_continue import UserBusyDeferred, read_uia_tree
+w = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False})
+w.state, w.claim = w.MONITORING, object()
+w.ui = SendFixture(UserBusyDeferred)
+with patch.object(w, "_stop_watching", side_effect=lambda: setattr(w, "state", w.IDLE)):
+    for _ in range(5):
+        w.focus_retry_at = 0
+        w._send_message()
+check("UserBusyDeferred never trips focus stop cap", w.state == w.MONITORING and w.focus_deferrals == 0 and w.ui.attempts == 5)
+
+# read_uia_tree scales past 30k nodes and skips AriaRole COM reads on leaves.
+role_reads = {"TextControl": 0, "AlertControl": 0}
+class _Rect:
+    left, top, right, bottom = 0, 0, 10, 10
+class _FakeCtrl:
+    def __init__(self, ctype, name=""):
+        self.ControlTypeName = ctype
+        self.Name = name
+        self.BoundingRectangle = _Rect()
+    @property
+    def AriaRole(self):
+        role_reads[self.ControlTypeName] = role_reads.get(self.ControlTypeName, 0) + 1
+        return "alert" if self.ControlTypeName == "AlertControl" else ""
+class _FakeAuto:
+    @staticmethod
+    def WalkControl(win, includeTop=False, maxDepth=130):
+        yield (_FakeCtrl("DocumentControl", "Cline"), 0)
+        yield (_FakeCtrl("AlertControl", "rate limit"), 1)
+        for idx in range(35005):
+            yield (_FakeCtrl("TextControl", f"line {idx}"), 1)
+with patch.dict("sys.modules", {"uiautomation": _FakeAuto}):
+    big_tree = read_uia_tree(object())
+check("read_uia_tree accepts 35k+ nodes", sum(1 for _ in big_tree.walk()) > 35000)
+check("read_uia_tree skips AriaRole on TextControl", role_reads["TextControl"] == 0 and role_reads["AlertControl"] == 1)
+
+# Network outage detection and offline recovery
+from cline_auto_continue import NETWORK_ERROR
+net_doc = node("Cline", "DocumentControl")
+net_err = node("alert", "AlertControl", net_doc)
+node("Network error: Failed to fetch", "TextControl", net_err)
+net_retry = node("Retry Request", "ButtonControl", net_err)
+net_state = apply_current_errors(net_doc, read_state(net_doc))
+check("network retry label & error detected", net_state.retry is net_retry and net_state.network_error)
+
+wn = MonitorWorker(queue.Queue(), {**cfg, "max_retries": 3, "max_network_retries": 10, "dry_run": False})
+wn.state, wn.claim = wn.MONITORING, object()
+class _ClickRec:
+    def __init__(self): self.clicks = 0
+    def click(self, b): self.clicks += 1
+wn.ui = _ClickRec()
+with patch("cline_auto_continue.is_network_reachable", return_value=False):
+    wn._handle_retry(net_retry, net_state)
+check("offline network waits without clicking or stopping", wn.state == wn.MONITORING and wn.ui.clicks == 0 and wn.network_retry_count == 0)
+with patch("cline_auto_continue.is_network_reachable", return_value=True):
+    for _ in range(5):
+        wn.retry_wait_until = 0
+        wn._handle_retry(net_retry, net_state)
+check("network retries survive past max_retries=3", wn.state == wn.MONITORING and wn.ui.clicks == 5 and wn.network_retry_count == 5)
+
+wn_send = MonitorWorker(queue.Queue(), {**cfg, "dry_run": False, "network_probe_on_send": True})
+wn_send.state, wn_send.claim = wn_send.MONITORING, object()
+wn_send.ui = SendFixture(None)
+with patch("cline_auto_continue.is_network_reachable", return_value=False):
+    sent_ok = wn_send._send_message()
+check("offline start/continue defers safely without stopping", not sent_ok and wn_send.state == wn_send.MONITORING and wn_send.ui.attempts == 0)
+
+# Project workspace binding, UIA context % meter, split-pane isolation, draft normalization, and RAM gating
+from cline_auto_continue import _drafts_match, active_chat_left, find_new_session_button, parse_context_pct, parse_workspace_name
+split_doc = node("Cline", "DocumentControl")
+node("Continue high-volume... 1d", "ButtonControl", split_doc, rect=(46, 343, 525, 381))
+node("Delete...", "ButtonControl", split_doc, rect=(491, 347, 520, 376))
+node("Copy assistant message", "ButtonControl", split_doc, rect=(641, 200, 674, 233))
+node("New session", "ButtonControl", split_doc, rect=(1677, 12, 1711, 46))
+node("Workspace Jobscraper-next, branch main", "ButtonControl", split_doc, rect=(1370, 1002, 1774, 1031))
+node("Context window: 780,000 of 10,00,000 tokens used (78%)", "ButtonControl", split_doc, rect=(1773, 999, 1807, 1033))
+split_prompt = node("Type a task...", "ComboBoxControl", split_doc, rect=(636, 858, 1760, 882))
+split_state = read_state(split_doc)
+check("workspace and context pct extracted from Cline Desktop UIA",
+      split_state.workspace == "Jobscraper-next" and split_state.context_pct == 78)
+check("active_chat_left isolates split pane from left history sidebar",
+      active_chat_left(split_prompt) == 596 and find_new_session_button(split_doc.walk(), active_chat_left(split_prompt)).name == "New session")
+check("_drafts_match normalizes CRLF vs LF safely",
+      _drafts_match("line1\r\nline2  \r\n", "line1\nline2\n"))
+
+wb = MonitorWorker(queue.Queue(), {**cfg, "project_name": "Jobscraper-next", "dry_run": False})
+wb.state, wb.claim = wb.MONITORING, object()
+other_doc = node("Cline", "DocumentControl")
+node("Workspace OtherRepo, branch main", "ButtonControl", other_doc, rect=(1370, 1002, 1774, 1031))
+node("Type a task...", "ComboBoxControl", other_doc, rect=(636, 858, 1760, 882))
+wb.ui = SendFixture(None)
+wb.ui.doc = other_doc
+check("bound project blocks actions when active workspace differs", not wb._workspace_ok(read_state(other_doc)))
+
+wr = MonitorWorker(queue.Queue(), {**cfg, "pause_on_low_ram": True, "minimum_free_ram_mib": 1400, "resume_free_ram_mib": 1500})
+wr.free_ram_mib, wr.low_ram = 1250, True
+check("low RAM pauses idle continuation", not wr._ram_allows_action() and wr.ram_wait_logged)
+wr.free_ram_mib, wr.low_ram = 1440, False
+check("hysteresis holds until free RAM hits resume threshold", not wr._ram_allows_action() and wr.ram_wait_logged)
+wr.free_ram_mib, wr.low_ram = 1520, False
+check("RAM recovery automatically unblocks continuation", wr._ram_allows_action() and not wr.ram_wait_logged)
+
+# Stale 'Agent is working...' placeholder must NOT mark busy when 'Send message' button is visible
+from cline_auto_continue import _parse_cli_args
+stale_doc = node("Cline", "DocumentControl")
+node("Agent is working... submit to queue another message", "ComboBoxControl", stale_doc, rect=(636, 858, 1760, 882))
+node("Send message", "ButtonControl", stale_doc, rect=(1768, 942, 1797, 971))
+check("visible Send message overrides stale working placeholder", not read_state(stale_doc).busy)
+cli_parsed = _parse_cli_args(["--autostart", "--project=Jobscraper-next", "--hwnd", "12345"])
+check("CLI args support concurrent hwnd and project binding",
+      cli_parsed["autostart"] and cli_parsed["project"] == "Jobscraper-next" and cli_parsed["hwnd"] == 12345)
+
+# Minimized window emits throttled host_minimized status instead of spamming UIA traceback,
+# and opt-in restore_minimized_when_idle triggers ShowWindow(hwnd, 9) only when idle.
+import cline_auto_continue as cac_mod
+orig_iconic, orig_show = cac_mod.user32.IsIconic, cac_mod.user32.ShowWindow
+try:
+    q1 = queue.Queue()
+    wm = MonitorWorker(q1, {**cfg, "restore_minimized_when_idle": False})
+    wm.hwnd, wm.state, wm.claim = 77777, wm.MONITORING, object()
+    wm._last_hidden_warn_at = 0.0
+    cac_mod.user32.IsIconic = lambda h: 1
+    restored = []
+    cac_mod.user32.ShowWindow = lambda h, cmd: restored.append((h, cmd)) or 1
+    wm._scan()
+    evts = []
+    while not q1.empty():
+        evts.append(q1.get_nowait())
+    check("minimized host emits host_minimized status without restoring by default",
+          any(k == "status" and v.get("action") == "host_minimized" for k, v in evts) and not restored)
+
+    q2 = queue.Queue()
+    wm2 = MonitorWorker(q2, {**cfg, "restore_minimized_when_idle": True})
+    wm2.hwnd, wm2.state, wm2.claim = 77778, wm2.MONITORING, object()
+    wm2.guard = type("G", (), {"user_busy": staticmethod(lambda: False)})()
+    wm2.ui = SendFixture(None)
+    wm2.ui.doc = other_doc
+    wm2._scan()
+    check("opt-in restore_minimized_when_idle calls ShowWindow SW_RESTORE when idle",
+          restored == [(77778, 9)])
+finally:
+    cac_mod.user32.IsIconic, cac_mod.user32.ShowWindow = orig_iconic, orig_show
+
+# Network outage cap enters cooldown instead of killing overnight watcher when stop_on_network_cap=False
+wn_cool = MonitorWorker(queue.Queue(), {**cfg, "max_network_retries": 2, "stop_on_network_cap": False, "retry_wait_s": 180, "dry_run": False})
+wn_cool.state, wn_cool.claim = wn_cool.MONITORING, object()
+wn_cool.network_retry_count = 2
+wn_cool.ui = _ClickRec()
+with patch("cline_auto_continue.is_network_reachable", return_value=True):
+    wn_cool._handle_retry(net_retry, net_state)
+check("network cap cooldown keeps watcher MONITORING when stop_on_network_cap=False",
+      wn_cool.state == wn_cool.MONITORING and wn_cool.retry_wait_until > 0 and wn_cool.network_retry_count == 0)
+
+# Stuck busy stream triggers Stop agent below handover_context_pct when unchanged >= max_busy_minutes
+wb_stuck = MonitorWorker(queue.Queue(), {**cfg, "project_name": "Jobscraper-next", "handover_context_pct": 68, "max_busy_minutes": 10, "dry_run": False})
+wb_stuck.state, wb_stuck.claim = wb_stuck.MONITORING, object()
+wb_stuck.busy_since = 0.0
+wb_stuck.busy_tail = ""
+stuck_doc = node("Cline", "DocumentControl")
+node("Workspace Jobscraper-next, branch main", "ButtonControl", stuck_doc, rect=(1370, 1002, 1774, 1031))
+node("Context window: 300,000 of 1,000,000 tokens used (30%)", "ButtonControl", stuck_doc, rect=(1773, 999, 1807, 1033))
+node("Stop agent", "ButtonControl", stuck_doc, rect=(1768, 942, 1797, 971))
+node("Agent is working...", "ComboBoxControl", stuck_doc, rect=(636, 858, 1760, 882))
+wb_stuck.ui = SendFixture(None)
+wb_stuck.ui.doc = stuck_doc
+wb_stuck.ui.clicks = 0
+wb_stuck.ui.click = lambda b: setattr(wb_stuck.ui, "clicks", wb_stuck.ui.clicks + 1)
+orig_iconic2 = cac_mod.user32.IsIconic
+try:
+    cac_mod.user32.IsIconic = lambda h: 0
+    with patch("time.monotonic", return_value=700.0):
+        wb_stuck._scan()
+finally:
+    cac_mod.user32.IsIconic = orig_iconic2
+check("max_busy_minutes unstucks frozen stream even below context threshold",
+      wb_stuck.ui.clicks == 1 and wb_stuck.busy_since is None)
+
+check("GetWindowTextW has strict 3-arg ctypes signature preventing access violation",
+      list(getattr(cac_mod.user32.GetWindowTextW, "argtypes", []) or []) == [cac_mod.ctypes.wintypes.HWND, cac_mod.ctypes.wintypes.LPWSTR, cac_mod.ctypes.c_int]
+      and callable(cac_mod.enum_vscode_windows)
+      and "GetWindowTextW(buf" not in open(os.path.join(os.path.dirname(cac_mod.__file__), "cline_auto_continue.py"), encoding="utf-8").read())
+
+# 2-concurrent slot gate, cloaked virtual-desktop host guard, and repeat-row anti-stall guidance
+_cac_log_guard._SLOT_GATE.release(os.getpid(), None)
+_cac_log_guard._SLOT_GATE.release(os.getpid(), 111)
+_cac_log_guard._SLOT_GATE.release(os.getpid(), 222)
+_cac_log_guard._SLOT_GATE.release(os.getpid(), 333)
+ok1, c1 = _cac_log_guard._SLOT_GATE.acquire(os.getpid(), 111, max_slots=2)
+ok2, c2 = _cac_log_guard._SLOT_GATE.acquire(os.getpid(), 222, max_slots=2)
+ok3, c3 = _cac_log_guard._SLOT_GATE.acquire(os.getpid(), 333, max_slots=2)
+_cac_log_guard._SLOT_GATE.release(os.getpid(), 111)
+ok3_after, _ = _cac_log_guard._SLOT_GATE.acquire(os.getpid(), 333, max_slots=2)
+_cac_log_guard._SLOT_GATE.release(os.getpid(), 222)
+_cac_log_guard._SLOT_GATE.release(os.getpid(), 333)
+check("2-concurrent LLM slot gate blocks 3rd concurrent turn until a slot frees",
+      ok1 and ok2 and not ok3 and c3 == 2 and ok3_after, (ok1, ok2, ok3, c3, ok3_after))
+
+q_ram = queue.Queue()
+w_ram = MonitorWorker(q_ram, cac_mod.load_config(defaults=cac_mod.DEFAULT_CONFIG))
+w_ram.command("ram_sample", (1320, False))
+check("ram_sample telemetry bypasses cmds queue so idle sends cannot false-abort",
+      w_ram.free_ram_mib == 1320 and not w_ram.low_ram and w_ram.cmds.empty())
+
+qc = queue.Queue()
+wc = MonitorWorker(qc, {**cfg})
+wc.hwnd, wc.state, wc.claim = 88888, wc.MONITORING, object()
+wc._last_hidden_warn_at = 0.0
+orig_cloaked = cac_mod.is_window_cloaked
+try:
+    cac_mod.is_window_cloaked = lambda h: True
+    wc._scan()
+finally:
+    cac_mod.is_window_cloaked = orig_cloaked
+ev_c = []
+while not qc.empty():
+    ev_c.append(qc.get_nowait())
+check("cloaked host on inactive Virtual Desktop emits host_cloaked cleanly",
+      any(k == "status" and v.get("action") == "host_cloaked" for k, v in ev_c))
+
+ws_worker = MonitorWorker(queue.Queue(), {**cfg, "workspace_dir": "D:\\Jobscraper-next", "intelligent_supervision": True})
+fake_tail = "Working on harvest_1797508263450_abc123 NEEDS_2_REQUIRED"
+with patch("subprocess.run", side_effect=OSError("skip")):
+    n1, done1 = ws_worker._collect_supervisor_guidance(fake_tail)
+    n2, done2 = ws_worker._collect_supervisor_guidance(fake_tail)
+check("supervisor detects repeated stuck row and injects --park instruction",
+      "--park harvest_1797508263450_abc123" in n2 and not done2)
+
+# Bound Cline Desktop window ("Cline v0.0.52") falls back to process cmdline when UIA workspace missing
+wb_desk = MonitorWorker(queue.Queue(), {**cfg, "project_name": "Jobscraper-next"})
+wb_desk.hwnd = 55555
+desk_no_ws = read_state(other_doc)
+desk_no_ws = type(desk_no_ws)(**{**desk_no_ws.__dict__, "workspace": None})
+orig_title, orig_exe, orig_cmd = wb_desk._window_title, cac_mod.process_exe_name, cac_mod._window_process_cmdline
+try:
+    wb_desk._window_title = lambda h: "Cline v0.0.52"
+    cac_mod.process_exe_name = lambda pid: "cline-app.exe"
+    cac_mod._window_process_cmdline = lambda h: '"D:\\Cline\\cline-app.exe" D:\\Jobscraper-next'
+    check("Cline Desktop cmdline fallback binds Jobscraper-next without UIA workspace pill", wb_desk._workspace_ok(desk_no_ws))
+    cac_mod._window_process_cmdline = lambda h: '"D:\\Cline\\cline-app.exe" D:\\OtherRepo'
+    check("Cline Desktop cmdline mismatch still blocks wrong project", not wb_desk._workspace_ok(desk_no_ws))
+finally:
+    wb_desk._window_title, cac_mod.process_exe_name, cac_mod._window_process_cmdline = orig_title, orig_exe, orig_cmd
+
+# Pre-navigation UserBusyDeferred during _handover preserves MONITORING and rolls back counters.
+wh = MonitorWorker(queue.Queue(), {**cfg, "project_name": "Jobscraper-next", "auto_handover": True, "handover_context_pct": 68, "prefer_fresh_handover": True, "handover_checkpoint_path": "", "dry_run": False})
+wh.hwnd, wh.state, wh.claim = 55556, wh.MONITORING, object()
+wh.ui = SendFixture(UserBusyDeferred)
+wh.ui.doc = split_doc
+with patch.object(wh, "_stop_watching", side_effect=lambda: setattr(wh, "state", wh.IDLE)):
+    wh._handover(refine_state(read_state(split_doc), ""))
+check("pre-navigation UserBusyDeferred in _handover stays MONITORING without burning budget",
+      wh.state == wh.MONITORING and not wh.handover_active and wh.handover_attempts == 0 and wh.goal_sends == 0 and wh.handover_count == 0 and wh.focus_retry_at > 0)
+
+# _focus_window attaches thread input when bare SetForegroundWindow stays blocked
+wf = MonitorWorker(queue.Queue(), {**cfg})
+attach_calls = []
+fg_holder = {"hwnd": 11111, "attached": False}
+with patch.object(cac_mod.user32, "GetForegroundWindow", side_effect=lambda: fg_holder["hwnd"]), \
+     patch.object(cac_mod.user32, "IsIconic", return_value=0), \
+     patch.object(cac_mod.user32, "GetWindowThreadProcessId", return_value=2222), \
+     patch.object(cac_mod.kernel32, "GetCurrentThreadId", return_value=3333), \
+     patch.object(cac_mod.user32, "AttachThreadInput", side_effect=lambda a, b, f: (attach_calls.append((a, b, f)), fg_holder.__setitem__("attached", bool(f)))[1] or True), \
+     patch.object(cac_mod.user32, "BringWindowToTop", return_value=1), \
+     patch.object(cac_mod.user32, "SetForegroundWindow", side_effect=lambda h: fg_holder.__setitem__("hwnd", h) if fg_holder["attached"] else 0), \
+     patch("cline_auto_continue.time.sleep"):
+    wf._focus_window(44444)
+check("_focus_window uses AttachThreadInput and detaches cleanly when background focus fails",
+      fg_holder["hwnd"] == 44444 and attach_calls == [(3333, 2222, True), (3333, 2222, False)])
+
+# Headless attach: session activity guard, 2-slot reservation across projects, NDJSON parsing, and fallback execution
+from cline_auto_continue import (build_headless_prompt, find_cline_cli,
+                                 parse_cli_json_line, session_activity_for_workspace)
+import io, json as _json
+
+with tempfile.TemporaryDirectory() as s_tmp:
+    ws_job = os.path.join(s_tmp, "Jobscraper-next")
+    ws_other = os.path.join(s_tmp, "Earlier")
+    os.makedirs(ws_job)
+    os.makedirs(ws_other)
+    # 1. Recent non-target active turn counts toward other_busy_count; completed target stays idle after quiet_s
+    s_other_dir = os.path.join(s_tmp, "session_other")
+    s_job_dir = os.path.join(s_tmp, "session_job")
+    os.makedirs(s_other_dir)
+    os.makedirs(s_job_dir)
+    with open(os.path.join(s_other_dir, "session_other.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_other", "cwd": ws_other}, f)
+    other_msg = os.path.join(s_other_dir, "session_other.messages.json")
+    with open(other_msg, "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "user", "content": []}]}, f)
+    with open(os.path.join(s_job_dir, "session_job.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_job", "cwd": ws_job}, f)
+    job_msg = os.path.join(s_job_dir, "session_job.messages.json")
+    with open(job_msg, "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "Done"}]}]}, f)
+    now_t = time.time() if "time" in globals() else __import__("time").time()
+    os.utime(other_msg, (now_t - 5, now_t - 5))
+    os.utime(job_msg, (now_t - 45, now_t - 45))
+    act_idle = session_activity_for_workspace(ws_job, sessions_dir=s_tmp, now=now_t, quiet_s=30)
+    check("session_activity ignores idle target and counts active other workspace",
+          not act_idle["target_busy"] and act_idle["other_busy_count"] == 1, act_idle)
+    # 2. Target with trailing tool_use stays busy even past quiet_s
+    with open(job_msg, "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "assistant", "content": [{"type": "tool_use", "name": "run_commands"}]}]}, f)
+    os.utime(job_msg, (now_t - 60, now_t - 60))
+    act_busy = session_activity_for_workspace(ws_job, sessions_dir=s_tmp, now=now_t, quiet_s=30)
+    check("session_activity detects mid-tool desktop turn",
+          act_busy["target_busy"] and act_busy["target_session_id"] == "s_job", act_busy)
+    # External slot reservation honors max_concurrent_requests=2 cleanly
+    _cac_log_guard._SLOT_GATE.release(os.getpid(), 444)
+    _cac_log_guard._SLOT_GATE.release(os.getpid(), 555)
+    ok_res1, cnt_res1 = _cac_log_guard._SLOT_GATE.acquire(os.getpid(), 444, max_slots=2, reserve_external=1)
+    ok_res2, cnt_res2 = _cac_log_guard._SLOT_GATE.acquire(os.getpid(), 555, max_slots=2, reserve_external=1)
+    _cac_log_guard._SLOT_GATE.release(os.getpid(), 444)
+    check("slot gate reserves active external Earlier request toward max=2",
+          ok_res1 and cnt_res1 == 2 and not ok_res2, (ok_res1, cnt_res1, ok_res2, cnt_res2))
+    # NDJSON parser & prompt builder
+    ev_text = parse_cli_json_line('{"type":"agent_event","event":{"type":"content_end","contentType":"text","text":"GOAL REACHED"}}')
+    ev_tok = parse_cli_json_line('{"type":"agent_event","event":{"type":"usage","totalInputTokens":12345}}')
+    ev_err = parse_cli_json_line('{"type":"error","message":"429 too many requests"}')
+    check("parse_cli_json_line extracts text, tokens, and error",
+          ev_text["text"] == "GOAL REACHED" and ev_tok["input_tokens"] == 12345 and "429" in ev_err["error"])
+    built = build_headless_prompt({"goal": "G100", "goal_done_marker": "GOAL REACHED", "message": "Loop", "handover_checkpoint_path": "cp.md"}, "[SUPERVISOR] x", "prev")
+    check("build_headless_prompt includes supervisor, checkpoint, goal, and instructions",
+          "[SUPERVISOR] x" in built and "prev" in built and "G100" in built and "cp.md" in built and "Loop" in built)
+    # Wrong-project desktop UI falls back seamlessly to mocked headless cline-cli turn without SetForegroundWindow
+    fake_cli = os.path.join(s_tmp, "cline-cli.exe")
+    with open(fake_cli, "w", encoding="utf-8") as f:
+        f.write("stub")
+    class _FakeProc:
+        def __init__(self):
+            self.stdout = io.StringIO('{"type":"agent_event","event":{"type":"usage","totalInputTokens":777}}\n{"type":"run_result","finishReason":"completed","text":"ok"}\n')
+            self.stderr = io.StringIO("")
+        def poll(self): return 0
+        def wait(self): return 0
+    fg_calls = []
+    q_hl = queue.Queue()
+    wh_cli = MonitorWorker(q_hl, {
+        **cfg, "project_name": "Jobscraper-next", "workspace_dir": ws_job, "headless_attach": True,
+        "headless_cli_path": fake_cli, "headless_sessions_dir": s_tmp, "dry_run": False, "auto_continue": True, "idle_quiet_s": 1,
+    })
+    wh_cli.hwnd, wh_cli.state, wh_cli.claim = 99991, wh_cli.MONITORING, object()
+    wh_cli.idle_since = __import__("time").monotonic() - 10
+    wh_cli.ui = SendFixture(None)
+    wh_cli.ui.doc = other_doc  # UI shows "OtherRepo", NOT "Jobscraper-next"
+    with open(job_msg, "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "done"}]}]}, f)
+    os.utime(job_msg, (now_t - 60, now_t - 60))
+    os.utime(other_msg, (now_t - 90, now_t - 90))
+    with patch.object(cac_mod.user32, "IsIconic", return_value=0), \
+         patch.object(cac_mod.user32, "IsWindow", return_value=1), \
+         patch.object(cac_mod.user32, "IsWindowVisible", return_value=1), \
+         patch.object(cac_mod, "is_window_cloaked", return_value=False), \
+         patch.object(cac_mod.user32, "SetForegroundWindow", side_effect=lambda h: fg_calls.append(h) or 1), \
+         patch.object(wh_cli, "_run_supervisor_maintenance"), \
+         patch.object(wh_cli, "_collect_supervisor_guidance", return_value=("", False)), \
+         patch("cline_auto_continue.subprocess.Popen", return_value=_FakeProc()) as popen_mock:
+        # 3a. Active background desktop session in Jobscraper-next must defer headless launch
+        os.utime(job_msg, (now_t - 5, now_t - 5))
+        wh_cli._scan()
+        held_while_desktop_active = (not popen_mock.called)
+        # 3b. Once background desktop session goes idle, headless cline-cli attaches without touching Earlier window
+        os.utime(job_msg, (now_t - 60, now_t - 60))
+        wh_cli.idle_since = __import__("time").monotonic() - 10
+        wh_cli._scan()
+        if wh_cli._headless_thread is not None:
+            wh_cli._headless_thread.join(timeout=5)
+    wh_cli.release_claim()
+    check("active background Jobscraper-next session defers overlapping headless launch", held_while_desktop_active)
+    check("wrong-project UI triggers headless cline-cli attach without focusing Earlier window",
+          popen_mock.called and wh_cli.goal_sends == 1 and wh_cli.goal_acknowledged and not fg_calls,
+          (popen_mock.called, wh_cli.goal_sends, wh_cli.goal_acknowledged, fg_calls))
+    # Windowless autostart succeeds cleanly when headless_attach is enabled
+    wh_nowin = MonitorWorker(queue.Queue(), {
+        **cfg, "project_name": "Jobscraper-next", "workspace_dir": ws_job, "headless_attach": True,
+        "headless_cli_path": fake_cli, "dry_run": True,
+    })
+    with patch.object(wh_nowin, "_enum_windows", return_value=[]):
+        wh_nowin._begin()
+    ok_nowin = (wh_nowin.state != wh_nowin.IDLE and wh_nowin.headless_claim is not None)
+    wh_nowin.release_claim()
+    check("MonitorWorker starts attached headlessly even with zero GUI windows", ok_nowin)
+
+    # 4. Frozen dir mtime + >30s gap with status='running' across TWO external Earlier sessions blocks headless Jobscraper launch
+    s_e1 = os.path.join(s_tmp, "session_earlier_1")
+    s_e2 = os.path.join(s_tmp, "session_earlier_2")
+    s_dead_cli = os.path.join(s_tmp, "session_dead_cli")
+    for p_dir in (s_e1, s_e2, s_dead_cli):
+        os.makedirs(p_dir, exist_ok=True)
+    with open(os.path.join(s_e1, "session_earlier_1.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_e1", "cwd": ws_other, "source": "desktop", "status": "running", "pid": 26840}, f)
+    with open(os.path.join(s_e1, "session_earlier_1.messages.json"), "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "thinking"}]}]}, f)
+    with open(os.path.join(s_e2, "session_earlier_2.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_e2", "cwd": ws_other, "source": "desktop", "status": "running", "pid": 26840}, f)
+    with open(os.path.join(s_e2, "session_earlier_2.messages.json"), "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "user", "content": [{"type": "tool_result"}]}]}, f)
+    with open(os.path.join(s_dead_cli, "session_dead_cli.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_dead", "cwd": ws_other, "source": "cli", "status": "running", "pid": 99999999}, f)
+    with open(os.path.join(s_dead_cli, "session_dead_cli.messages.json"), "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "user", "content": []}]}, f)
+    os.utime(os.path.join(s_e1, "session_earlier_1.messages.json"), (now_t - 45, now_t - 45))
+    os.utime(s_e1, (now_t - 7200, now_t - 7200))  # Frozen Windows dir mtime must NOT hide live messages.json
+    os.utime(os.path.join(s_e2, "session_earlier_2.messages.json"), (now_t - 50, now_t - 50))
+    with open(other_msg, "w", encoding="utf-8") as f:
+        _json.dump({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "done"}]}]}, f)
+    os.utime(other_msg, (now_t - 90, now_t - 90))
+    os.utime(job_msg, (now_t - 90, now_t - 90))
+    with open(os.path.join(s_job_dir, "session_job.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_job", "cwd": ws_job, "source": "desktop", "status": "idle"}, f)
+    act_two = session_activity_for_workspace(ws_job, sessions_dir=s_tmp, now=now_t, quiet_s=30)
+    check("counts 2 running Earlier sessions even >30s gap/frozen dir_mtime and ignores dead CLI pid",
+          not act_two["target_busy"] and act_two["other_busy_count"] == 2 and "s_dead" not in act_two["other_sessions"],
+          act_two)
+
+    # 5. Headless turn timeout logs time budget cooldown instead of inflating network_retry_count
+    class _TimeoutProc:
+        def __init__(self):
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO('{"type":"error","message":"run timed out after 900s"}\n')
+        def poll(self): return 1
+        def wait(self): return 1
+    wt = MonitorWorker(queue.Queue(), {**cfg, "project_name": "Jobscraper-next", "workspace_dir": ws_job, "headless_attach": True, "dry_run": False})
+    wt.state = wt.MONITORING
+    wt.network_retry_count = 0
+    with patch("cline_auto_continue.subprocess.Popen", return_value=_TimeoutProc()):
+        wt._run_headless_process(fake_cli, ws_job, "hi", "test")
+    check("headless turn timeout avoids fake network_retry_count increment",
+          wt.network_retry_count == 0 and wt.retry_count == 0 and wt.retry_wait_until > 0)
+
+    # 6. Cached supervisor guidance returns str (never list) when called twice within 45s without tail
+    ws_sup = MonitorWorker(queue.Queue(), {**cfg, "workspace_dir": "D:\\Jobscraper-next", "intelligent_supervision": True})
+    ws_sup._last_sup_guidance_at = __import__("time").monotonic()
+    ws_sup._last_sup_guidance_val = (["GOAL applied=1191 target=10000"], False)
+    s_cached, d_cached = ws_sup._collect_supervisor_guidance("")
+    check("cached _collect_supervisor_guidance returns string instead of raw list",
+          isinstance(s_cached, str) and "[SUPERVISOR] GOAL applied=1191" in s_cached and not d_cached,
+          (type(s_cached), s_cached))
+    ws_sup._collect_supervisor_guidance("stuck on best_1798227991518_2e1975 MISSING_REQUIRED")
+    s_repeat, _ = ws_sup._collect_supervisor_guidance("still retrying best_1798227991518_2e1975")
+    check("supervisor ANTI-STALL detects repeated best_* row IDs across headless tails",
+          "ANTI-STALL:" in s_repeat and "best_1798227991518_2e1975" in s_repeat and "--park best_1798227991518_2e1975" in s_repeat,
+          s_repeat)
+
+    # 7. Active external Earlier session blocks cmdline fallback during blank UIA reload
+    wb_iso = MonitorWorker(queue.Queue(), {
+        **cfg, "project_name": "Jobscraper-next", "workspace_dir": ws_job,
+        "headless_attach": True, "headless_cli_path": fake_cli, "headless_sessions_dir": s_tmp,
+    })
+    wb_iso.hwnd = 55557
+    os.utime(os.path.join(s_e1, "session_earlier_1.messages.json"), (now_t - 5, now_t - 5))
+    orig_t, orig_e, orig_c = wb_iso._window_title, cac_mod.process_exe_name, cac_mod._window_process_cmdline
+    try:
+        wb_iso._window_title = lambda h: "Cline v0.0.52"
+        cac_mod.process_exe_name = lambda pid: "cline-app.exe"
+        cac_mod._window_process_cmdline = lambda h: '"D:\\Cline\\cline-app.exe" D:\\Jobscraper-next'
+        check("active external Earlier session blocks cmdline fallback when UIA workspace missing",
+              not wb_iso._workspace_ok(desk_no_ws))
+    finally:
+        wb_iso._window_title, cac_mod.process_exe_name, cac_mod._window_process_cmdline = orig_t, orig_e, orig_c
+
+    # 8. Dead host HWND cleanly clears window claim and falls back to headless instead of calling snapshot()
+    wb_dead = MonitorWorker(queue.Queue(), {
+        **cfg, "project_name": "Jobscraper-next", "workspace_dir": ws_job,
+        "headless_attach": True, "headless_cli_path": fake_cli, "headless_sessions_dir": s_tmp,
+        "dry_run": False, "auto_continue": True, "idle_quiet_s": 1,
+    })
+    wb_dead.hwnd, wb_dead.state, wb_dead.claim = 55558, wb_dead.MONITORING, object()
+    os.utime(job_msg, (now_t - 90, now_t - 90))
+    os.utime(other_msg, (now_t - 90, now_t - 90))
+    os.utime(os.path.join(s_e1, "session_earlier_1.messages.json"), (now_t - 90, now_t - 90))
+    with open(os.path.join(s_e1, "session_earlier_1.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_e1", "cwd": ws_other, "source": "desktop", "status": "idle"}, f)
+    with open(os.path.join(s_e2, "session_earlier_2.json"), "w", encoding="utf-8") as f:
+        _json.dump({"session_id": "s_e2", "cwd": ws_other, "source": "desktop", "status": "idle"}, f)
+    snap_calls = []
+    with patch.object(cac_mod.user32, "IsWindow", return_value=0), \
+         patch.object(wb_dead.ui, "snapshot", side_effect=lambda: snap_calls.append(1)), \
+         patch.object(wb_dead, "_tick_headless") as mock_tick:
+        wb_dead._scan()
+    wb_dead.release_claim()
+    check("dead host HWND clears claim cleanly and falls back to headless without UIA snapshot",
+          wb_dead.hwnd is None and wb_dead.claim is None and not snap_calls and mock_tick.called)
+
+try:
+    os.remove(_TEST_LOG_PATH)
+except OSError:
+    pass
+try:
+    os.remove(_TEST_SLOTS_PATH)
+except OSError:
+    pass
+
 
 print()
 if FAILURES:

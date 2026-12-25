@@ -34,6 +34,20 @@ class ResourceTests(unittest.TestCase):
 
     def test_no_chrome(self):
         self.assertEqual(parse_sample(payload(0,0)).chrome_processes, 0)
+        events = []
+        monitor = ResourceMonitor(lambda k,v: events.append((k,v)), sampler=lambda: parse_sample(payload(0,0)))
+        monitor.poll_once()
+        monitor.poll_once()
+        text, low = [v for k,v in events if k=="resources"][-1]
+        warn = next(v for k,v in events if k=="resource_warning")
+        self.assertTrue(low)
+        self.assertIn("check heavy desktop apps", text)
+        self.assertNotIn("JobScraper", warn)
+        events2 = []
+        m2 = ResourceMonitor(lambda k,v: events2.append((k,v)), sampler=lambda: parse_sample(payload()), warning_text="Custom low RAM note")
+        m2.poll_once()
+        m2.poll_once()
+        self.assertEqual(next(v for k,v in events2 if k=="resource_warning"), "Custom low RAM note")
 
     def test_reject_bad_values(self):
         for raw in ('{}', 'null', 'bad', payload(1,3), payload(free=9000), payload(-1,0)):

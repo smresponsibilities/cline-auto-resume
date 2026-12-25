@@ -4,4 +4,6 @@ __pycache__/
 *_out.txt
 *_err.txt
 cline_auto_continue_config.json
+.concurrent_llm_slots.json
+night_mode_state.json
 .agents/

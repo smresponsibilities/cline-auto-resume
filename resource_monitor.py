@@ -110,18 +110,20 @@ class ResourceTrend:
                 f"working set sum {sample.chrome_mib} MiB; "
                 f"free RAM {sample.free_mib} MiB")
         if low:
-            text += " | sustained low RAM: inspect owned browsers"
+            text += (" | sustained low RAM: inspect owned browsers"
+                     if sample.chrome_processes > 0 else " | sustained low RAM: check heavy desktop apps")
         return text, low
 
 
 class ResourceMonitor(threading.Thread):
     """Separate sampler: UIA hangs do not stop telemetry; no mouse or keyboard input."""
-    def __init__(self, emit, interval=30, minimum_free_mib=1200, sampler=sample_windows):
+    def __init__(self, emit, interval=30, minimum_free_mib=1200, sampler=sample_windows, warning_text=None):
         super().__init__(daemon=True)
         self.emit = emit
         self.interval = max(10, interval)
         self.trend = ResourceTrend(minimum_free_mib)
         self.sampler = sampler
+        self.warning_text = warning_text
         self.stop_event = threading.Event()
         self.last_warning = False
 
@@ -137,6 +139,7 @@ class ResourceMonitor(threading.Thread):
         if self.stop_event.is_set():
             return
         self.emit("resources", (text, low))
+        self.emit("ram_sample", (sample.free_mib if sample is not None else None, low))
         if sample is None:
             details = "Memory breakdown unavailable"
         else:
@@ -147,7 +150,13 @@ class ResourceMonitor(threading.Thread):
                 details += "\nTop private committed memory (not physical RAM): " + groups
         self.emit("resource_details", details)
         if low and not self.last_warning:
-            self.emit("resource_warning", "Sustained low RAM. Inspect JobScraper-owned browser trees; never kill all Chrome.")
+            warn_msg = self.warning_text
+            if not warn_msg:
+                if sample is not None and sample.chrome_processes == 0:
+                    warn_msg = "Sustained low RAM (0 Chrome processes). Close unused desktop apps if sluggish; watcher continues."
+                else:
+                    warn_msg = "Sustained low RAM. Inspect JobScraper-owned browser trees; never kill all Chrome."
+            self.emit("resource_warning", warn_msg)
         self.last_warning = low
 
     def run(self):
