@@ -57,6 +57,10 @@ LOG_PATH = os.path.join(BASE_DIR, "cline_auto_continue.log")
 
 DEFAULT_CONFIG = {
     "language": "en",
+    "host_mode": "auto",           # "auto" | "cline" | "chatgpt"
+    "chatgpt_unlimited": True,     # bypass FreeInference caps, slot gates, and send/run limits on ChatGPT/Dots hosts
+    "unlimited_mode": False,       # force unlimited mode regardless of host
+    "watch_browser_chatgpt": True, # include Chrome/Edge windows explicitly titled ChatGPT or OpenAI Dots
     "project_name": "",
     "auto_start": False,
     "scan_interval_s": 20,
@@ -125,6 +129,13 @@ DEFAULT_CONFIG = {
     "start_delay_s": 3,
     "pause_on_user_input": True,
     "foreign_input_quiet_s": 10,
+    "chatgpt_dots_max_lanes": 1,
+    "night_mode": False,
+    "night_repair_grace_s": 35,
+    "night_repair_cooldown_s": 15,
+    "dots_slot_configs": [
+        "chatgpt_dots_config.json",
+    ],
 }
 
 # Explicit opt-in; existing installations retain their saved preferences.
@@ -140,8 +151,45 @@ LONG_RUN_PRESET = {
 }
 
 
+# Explicit opt-in for ChatGPT Desktop, Codex, and OpenAI Dots (unlimited usage).
+CHATGPT_DOTS_PRESET = {
+    "host_mode": "chatgpt",
+    "chatgpt_unlimited": True,
+    "unlimited_mode": True,
+    "watch_browser_chatgpt": True,
+    "freeinference_daily_reset": False,
+    "headless_attach": False,
+    "auto_handover": False,
+    "auto_model_switch": False,
+    "auto_approve": True,
+    "auto_resume": True,
+    "auto_retry": True,
+    "auto_continue": True,
+    "dry_run": True,
+    "keep_awake": True,
+    "max_run_minutes": 1440,
+    "goal_max_sends": 10000,
+    "idle_quiet_s": 1200,
+    "scan_interval_s": 30,
+    "chatgpt_dots_max_lanes": 1,
+    "max_retries": 10,
+    "api_retry_wait_s": 20,
+    "send_ack_timeout_s": 120,
+    "monitor_chrome": True,
+    "resource_interval_s": 30,
+    "minimum_free_ram_mib": 500,
+    "pause_on_low_ram": False,
+    "restore_minimized_when_idle": True,
+    "resume_free_ram_mib": 650,
+}
+
+
 def long_run_options(freeinference):
     return {**LONG_RUN_PRESET, "freeinference_daily_reset": bool(freeinference)}
+
+
+def chatgpt_dots_options(dry_run=True):
+    return {**CHATGPT_DOTS_PRESET, "dry_run": bool(dry_run)}
 
 
 user32 = ctypes.windll.user32
@@ -181,6 +229,7 @@ for _dll, _name, _restype, _args in (
     (kernel32, "GetCurrentThreadId", ctypes.wintypes.DWORD, []),
     (user32, "GetWindowTextLengthW", ctypes.c_int, [ctypes.wintypes.HWND]),
     (user32, "GetWindowTextW", ctypes.c_int, [ctypes.wintypes.HWND, ctypes.wintypes.LPWSTR, ctypes.c_int]),
+    (user32, "SendMessageTimeoutW", ctypes.c_size_t, [ctypes.wintypes.HWND, ctypes.wintypes.UINT, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM, ctypes.wintypes.UINT, ctypes.wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]),
     (user32, "GetWindowRect", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.RECT)]),
     (user32, "EnumWindows", ctypes.wintypes.BOOL, [WNDENUMPROC, ctypes.wintypes.LPARAM]),
     (user32, "EnumChildWindows", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND, WNDENUMPROC, ctypes.wintypes.LPARAM]),
@@ -395,7 +444,83 @@ def process_exe_name(pid):
         kernel32.CloseHandle(handle)
 
 
-HOST_EXES = ("code.exe", "code - insiders.exe", "cline-app.exe")
+CLINE_HOST_EXES = ("code.exe", "code - insiders.exe", "cline-app.exe")
+CHATGPT_DESKTOP_EXES = ("chatgpt.exe", "codex.exe")
+CHATGPT_BROWSER_EXES = ("chrome.exe", "msedge.exe")
+HOST_EXES = CLINE_HOST_EXES + CHATGPT_DESKTOP_EXES + CHATGPT_BROWSER_EXES
+
+_BROWSER_SUFFIX_RE = re.compile(
+    r"\s+-\s+(?:(?:personal|work|profile\s+\d+)\s+-\s+)?(?:google chrome|microsoft[\u200b\s]*edge)(?:\s*-\s*incognito|\s*-\s*inprivate)?\s*$",
+    re.I,
+)
+_JOB_TITLE_GUARD_RE = re.compile(
+    r"\b(?:job application|apply\b|greenhouse|lever\.co|ashbyhq|workday|smartrecruiters|careers?\b)\b",
+    re.I,
+)
+_CHATGPT_DOTS_EXACT_RE = re.compile(r"^(?:chatgpt|dots|openai\s+dots)$", re.I)
+_CHATGPT_DOTS_BOUND_RE = re.compile(
+    r"(?:^(?:chatgpt|dots|openai\s+dots)\s*[\-\u2013\u2014|·:]|"
+    r"[\-\u2013\u2014|·:]\s*(?:chatgpt|dots|openai\s+dots)$|"
+    r"\bopenai\s+dots\b)",
+    re.I,
+)
+_IGNORED_WINDOW_CLASSES = {"tooltips_class32", "ime", "msctfime ui", "chrome_statustraywindow"}
+
+
+def is_chatgpt_browser_title(title):
+    """True only for browser windows explicitly showing ChatGPT or OpenAI Dots (never job tabs)."""
+    raw = (title or "").strip()
+    if not raw or _JOB_TITLE_GUARD_RE.search(raw):
+        return False
+    stripped = _BROWSER_SUFFIX_RE.sub("", raw).strip()
+    if not stripped:
+        return False
+    return bool(_CHATGPT_DOTS_EXACT_RE.match(stripped) or _CHATGPT_DOTS_BOUND_RE.search(stripped))
+
+
+def host_kind_for_exe(exe, title=""):
+    """Classify a host window executable/title into 'chatgpt' (incl. Codex & Dots) or 'cline'."""
+    exe_cf = (exe or "").strip().casefold()
+    if exe_cf in CHATGPT_DESKTOP_EXES:
+        return "chatgpt"
+    if exe_cf in CHATGPT_BROWSER_EXES and is_chatgpt_browser_title(title):
+        return "chatgpt"
+    return "cline"
+
+
+def host_kind_from_label(label):
+    txt = (label or "").strip().casefold()
+    if txt.startswith(("chatgpt /", "chatgpt —", "openai dots", "dots —")):
+        return "chatgpt"
+    return "cline"
+
+
+def host_mode_mismatch(host_mode, actual_kind):
+    mode = (host_mode or "auto").strip().casefold()
+    kind = (actual_kind or "").strip().casefold()
+    if mode in ("chatgpt", "cline") and kind in ("chatgpt", "cline"):
+        return mode != kind
+    return False
+
+
+def filter_windows_for_mode(wins, host_mode="auto"):
+    """Strictly restrict enumerated host windows to the configured host_mode."""
+    mode = (host_mode or "auto").strip().casefold()
+    if mode not in ("chatgpt", "cline"):
+        return list(wins)
+    out = []
+    for item in wins:
+        title = item[1] if len(item) >= 2 else ""
+        if host_kind_from_label(title) == mode:
+            out.append(item)
+    return out
+
+
+def is_unlimited_mode(cfg, host_kind="cline"):
+    """True when ChatGPT/Dots unlimited execution or explicit unlimited_mode applies."""
+    if cfg.get("unlimited_mode"):
+        return True
+    return host_kind == "chatgpt" and bool(cfg.get("chatgpt_unlimited", True))
 
 
 def window_class_name(hwnd):
@@ -420,16 +545,24 @@ def render_widgets(hwnd):
 
 
 def wake_accessibility(win):
-    """Chromium builds the accessibility tree only when a client asks for it.
-    The render widget is asked first, then every document, or the window's own
-    tree may show no page at all."""
+    """Chromium/Electron builds the accessibility tree only when a client asks
+    for it. Send WM_GETOBJECT(OBJID_CLIENT) to each render widget first (required
+    by ChatGPT Desktop / Codex), then query its children and documents."""
     import uiautomation as auto
     try:
-        for hwnd in render_widgets(win.NativeWindowHandle):
+        rws = render_widgets(win.NativeWindowHandle)
+        for hwnd in rws:
+            try:
+                res = ctypes.c_size_t(0)
+                user32.SendMessageTimeoutW(hwnd, 0x003D, 0, -4, 0x0002, 1000, ctypes.byref(res))
+            except Exception:
+                pass
             try:
                 auto.ControlFromHandle(hwnd).GetChildren()
             except Exception:
                 pass
+        if rws:
+            time.sleep(0.35)
     except Exception:
         pass
     try:
@@ -480,27 +613,43 @@ def _window_process_cmdline(hwnd):
         return ""
 
 
-def host_window_label(exe, cls, title, rect, minimized=False):
-    """Exclude known desktop helper windows; label real hosts honestly."""
+def host_window_label(exe, cls, title, rect, minimized=False, include_browser_chatgpt=True):
+    """Exclude known desktop helper windows; label real Cline, ChatGPT, Codex, and Dots hosts."""
     width, height = rect[2] - rect[0], rect[3] - rect[1]
     if not minimized and (width < 160 or height < 120):
         return None
-    if exe == "cline-app.exe":
-        if cls.casefold() in {"bot.cline.app-sic", "tao thread event target"}:
+    exe_cf = (exe or "").strip().casefold()
+    cls_cf = (cls or "").strip().casefold()
+    clean_title = (title or "").strip()
+    if cls_cf in _IGNORED_WINDOW_CLASSES:
+        return None
+    if exe_cf == "cline-app.exe":
+        if cls_cf in {"bot.cline.app-sic", "tao thread event target"}:
             return None
-        if cls.casefold() != "tauri window" and not title.strip():
+        if cls_cf != "tauri window" and not clean_title:
             return None
-        return "Cline Desktop" + (" — " + title.strip() if title.strip() else "")
-    if exe in ("code.exe", "code - insiders.exe"):
-        if not title.strip():
+        return "Cline Desktop" + (" — " + clean_title if clean_title else "")
+    if exe_cf in ("code.exe", "code - insiders.exe"):
+        if not clean_title:
             return None
-        return "VS Code — " + title.strip()
+        return "VS Code — " + clean_title
+    if exe_cf == "chatgpt.exe":
+        if not clean_title and cls_cf not in {"chrome_widgetwin_1", "applicationframewindow", "winuidesktopwin32windowclass"}:
+            return None
+        return "ChatGPT / Dots" + (" — " + clean_title if clean_title else "")
+    if exe_cf == "codex.exe":
+        if not clean_title and cls_cf not in {"chrome_widgetwin_1", "applicationframewindow", "winuidesktopwin32windowclass"}:
+            return None
+        return "ChatGPT / Codex" + (" — " + clean_title if clean_title else "")
+    if include_browser_chatgpt and exe_cf in CHATGPT_BROWSER_EXES and is_chatgpt_browser_title(clean_title):
+        stripped = _BROWSER_SUFFIX_RE.sub("", clean_title).strip()
+        return "ChatGPT / Dots (Web) — " + (stripped or clean_title)
     return None
 
 
-def enum_vscode_windows():
-    """[(hwnd, title, (l, t, r, b))] of visible windows that can host a Cline
-    webview: VS Code (the extension) and the Cline desktop app itself."""
+def enum_vscode_windows(include_browser_chatgpt=True):
+    """[(hwnd, title, (l, t, r, b))] of visible windows that can host Cline,
+    ChatGPT Desktop, Codex, or OpenAI Dots (including explicit browser tabs)."""
     found = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
@@ -509,6 +658,8 @@ def enum_vscode_windows():
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         exe = process_exe_name(pid.value)
         if exe not in HOST_EXES:
+            return True
+        if exe in CHATGPT_BROWSER_EXES and not include_browser_chatgpt:
             return True
         cls = window_class_name(hwnd)
         # Allow tray-hidden Tauri Window for Cline Desktop (closes to tray with IsWindowVisible=False).
@@ -521,7 +672,10 @@ def enum_vscode_windows():
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         bounds = (rect.left, rect.top, rect.right, rect.bottom)
         minimized = bool(user32.IsIconic(hwnd))
-        label = host_window_label(exe, cls, buf.value, bounds, minimized=minimized)
+        label = host_window_label(
+            exe, cls, buf.value, bounds, minimized=minimized,
+            include_browser_chatgpt=include_browser_chatgpt,
+        )
         if label:
             found.append((hwnd, label, bounds))
         return True
@@ -967,7 +1121,7 @@ RESUME_NAMES = {"resume task", "resume"}
 STOP_NAMES = {"stop", "cancel", "pause", "stop task"}
 LIMIT_PHRASES = re.compile(
     r"(rate limit(?:ing)? (?:is )?(?:active|reached)|usage limit (?:reached|exceeded)|"
-    r"(?:reached|hit|exceeded) (?:your |the )?(?:usage|daily|free|weekly) limit|"
+    r"(?:reached|hit|exceeded) (?:your |the )?(?:usage|daily(?:\s+\w+)?|free|weekly|monthly) limit|"
     r"credit balance is too low|insufficient (?:credits|balance)|"
     r"(?:daily cost quota|daily quota|quota) (?:exceeded|exhausted)|daily_quota_exceeded|429\s*[:\-]?\s*too many requests)", re.I)
 
@@ -985,7 +1139,39 @@ CONTEXT_PHRASES = re.compile(
 CONTEXT_PCT_RE = re.compile(r"context\s+window:\s*[\d,]+\s+of\s+[\d,]+\s+tokens\s+used\s*\((\d{1,3})%\)", re.I)
 WORKSPACE_BTN_RE = re.compile(r"^Workspace\s+(.+?)(?:,\s*branch\s+.*)?$", re.I)
 NEW_CHAT_BUTTON_NAMES = ("New session", "New Task", "Start New Task", "New Chat", "New")
+
+# ChatGPT Desktop / Codex / OpenAI Dots UIA patterns.
+CHATGPT_PROMPT_PLACEHOLDERS = re.compile(
+    r"^(ask anything|message chatgpt|message\b.*|ask (?:your )?dot.*|reply to.*|"
+    r"send a message.*|type a message.*|what can i help with\??|write a prompt.*|"
+    r"work with codex.*)", re.I)
+CHATGPT_APPROVE_NAMES = {"approve", "allow", "allow once", "always allow", "confirm", "accept"}
+CHATGPT_REJECT_NAMES = {"reject", "deny", "decline", "don't allow", "dont allow", "cancel"}
+CHATGPT_RETRY_NAMES = {"retry", "try again", "regenerate", "regenerate response", "reconnect"}
+CHATGPT_RESUME_NAMES = {"continue generating", "continue response", "continue", "resume", "resume task", "keep going"}
+CHATGPT_STOP_NAMES = {"stop", "stop generating", "stop streaming", "stop response", "stop thinking", "cancel", "pause", "interrupt"}
+CHATGPT_SEND_NAMES = {"send prompt", "send message", "send"}
+CHATGPT_NEW_CHAT_NAMES = ("New chat", "New thread", "New Dot chat", "New task", "New session", "New")
+CHATGPT_ANCHOR_PREFIXES = ("copy assistant message", "copy response", "good response", "bad response", "read aloud")
+CHATGPT_PLACEHOLDER_VALUES = {
+    "send a message", "ask anything", "message chatgpt",
+    "ask your dot", "ask your dot anything", "type a message",
+}
+CHATGPT_BUSY_TEXT_RE = re.compile(
+    r"(?:\b(?:is\s+typing|is\s+thinking|generating\s+response|searching\s+the\s+web)\b|"
+    r"\b(?:working|running)\s+on\b).{0,25}(?:\.\.\.|…)?$",
+    re.I,
+)
 HANDOVER_READY = "handover ready"
+
+
+def is_composer_empty(val, host_kind="cline"):
+    """True when the composer holds no user draft (ignores known ChatGPT placeholders)."""
+    if val == "":
+        return True
+    if host_kind == "chatgpt" and isinstance(val, str):
+        return val.strip().casefold() in CHATGPT_PLACEHOLDER_VALUES
+    return False
 
 
 def parse_reset_time(text, now=None):
@@ -1011,16 +1197,16 @@ def parse_reset_time(text, now=None):
     if m:                       # countdown "try again in 4:30" = 4 min 30 s
         return now + dt.timedelta(minutes=int(m["h"]), seconds=int(m["m"]))
 
-    m = re.search(r"\b(?:in|after|for the next)\s+(?P<h>\d+)\s*h(?:r|our)?s?"
-                  r"(?:\s*(?P<m>\d+)\s*m(?:in)?)?", text, re.I)
-    if m:                                            # "in 2 hr 15 min" — the 'h' is required
+    m = re.search(r"\b(?:in|after|for the next)\s+(?:(?:about|around|roughly|approximately)\s+|~\s*)?"
+                  r"(?P<h>\d+)\s*h(?:r|our)?s?(?:\s*(?P<m>\d+)\s*m(?:in)?)?", text, re.I)
+    if m:                                            # "in 2 hr 15 min" / "in about 20 hours"
         return now + dt.timedelta(hours=int(m["h"]), minutes=int(m["m"] or 0))
 
-    m = re.search(r"\b(?:in|after|for the next)\s+(?P<m>\d+)\s*min", text, re.I)
+    m = re.search(r"\b(?:in|after|for the next)\s+(?:(?:about|around|roughly|approximately)\s+|~\s*)?(?P<m>\d+)\s*min", text, re.I)
     if m:
         return now + dt.timedelta(minutes=int(m["m"]))
 
-    m = re.search(r"\b(?:in|after|for the next)\s+(?P<s>\d+)\s*sec", text, re.I)
+    m = re.search(r"\b(?:in|after|for the next)\s+(?:(?:about|around|roughly|approximately)\s+|~\s*)?(?P<s>\d+)\s*sec", text, re.I)
     if m:
         return now + dt.timedelta(seconds=int(m["s"]))
 
@@ -1057,26 +1243,37 @@ def detect_limit_notice(texts, now=None):
     return None, None
 
 
-def find_prompt(nodes):
-    """The chat input. The Cline desktop app exposes its composer as a wide
-    ComboBoxControl near the bottom ("Type a task…", "…submit to queue another
-    message"); VS Code's extension uses a plain textarea. Order of attempts:
-    an EditControl whose placeholder matches, then the bottom-most wide combo
-    box, then the bottom-most wide EditControl (the composer is always the
-    lowest text box in the webview)."""
+def find_prompt(nodes, host_kind="cline"):
+    """The chat input. Cline exposes a wide ComboBoxControl or plain textarea;
+    ChatGPT Desktop / Codex / OpenAI Dots expose an EditControl/DocumentControl
+    labeled 'Ask anything' or 'Message ChatGPT'."""
+    placeholders = CHATGPT_PROMPT_PLACEHOLDERS if host_kind == "chatgpt" else PROMPT_PLACEHOLDERS
     named = [n for n in nodes if n.type == "EditControl" and n.visible
-             and PROMPT_PLACEHOLDERS.match(n.name.strip())]
+             and placeholders.match(n.name.strip())]
     if named:
         return named[0]
+    if host_kind == "chatgpt":
+        named_docs = [n for n in nodes if n.type in ("DocumentControl", "ComboBoxControl") and n.visible
+                      and placeholders.match(n.name.strip())]
+        if named_docs:
+            return max(named_docs, key=lambda n: n.rect[3])
     combos = [n for n in nodes if n.type == "ComboBoxControl" and n.visible
               and (n.rect[2] - n.rect[0]) > 300]
     if combos:
         return max(combos, key=lambda n: n.rect[3])
     boxes = [n for n in nodes if n.type == "EditControl" and n.visible
              and (n.rect[2] - n.rect[0]) > 200]
-    if not boxes:
-        return None
-    return max(boxes, key=lambda n: n.rect[3])
+    if boxes:
+        return max(boxes, key=lambda n: n.rect[3])
+    if host_kind == "chatgpt":
+        editable_docs = [
+            n for n in nodes if n.type == "DocumentControl" and n.visible
+            and n.role.casefold() in ("textbox", "combobox")
+            and (n.rect[2] - n.rect[0]) > 200 and (n.rect[3] - n.rect[1]) < 350
+        ]
+        if editable_docs:
+            return max(editable_docs, key=lambda n: n.rect[3])
+    return None
 
 
 def button_by_names(nodes, names):
@@ -1086,10 +1283,12 @@ def button_by_names(nodes, names):
     return None
 
 
-def active_chat_left(prompt):
-    """In split-view Cline Desktop, exclude the left history sidebar when locating active controls."""
+def active_chat_left(prompt, host_kind="cline"):
+    """Exclude left history sidebar when locating active controls.
+    ChatGPT Dots places left-aligned speaker headers ~50px left of the composer."""
     if prompt is not None and prompt.rect[0] >= 500 and (prompt.rect[2] - prompt.rect[0]) > 300:
-        return prompt.rect[0] - 40
+        margin = 80 if host_kind == "chatgpt" else 40
+        return prompt.rect[0] - margin
     return 0
 
 
@@ -1118,14 +1317,15 @@ def parse_workspace_name(nodes):
     return None
 
 
-def find_new_session_button(nodes, chat_left=0):
+def find_new_session_button(nodes, chat_left=0, host_kind="cline"):
     node_list = list(nodes.walk() if isinstance(nodes, Node) else nodes)
     pane_nodes = [n for n in node_list if in_active_pane(n, chat_left)]
-    for label in NEW_CHAT_BUTTON_NAMES:
+    names = CHATGPT_NEW_CHAT_NAMES if host_kind == "chatgpt" else NEW_CHAT_BUTTON_NAMES
+    for label in names:
         btn = unique_named(pane_nodes, label, ("ButtonControl",))
         if btn is not None:
             return btn
-    for label in NEW_CHAT_BUTTON_NAMES:
+    for label in names:
         btn = unique_named(node_list, label, ("ButtonControl",))
         if btn is not None:
             return btn
@@ -1152,12 +1352,12 @@ class WebviewState:
     texts: list = field(default_factory=list)
 
 
-def read_state(root, goal_marker=None):
+def read_state(root, goal_marker=None, host_kind="cline"):
     """Scan a webview document (or a whole window) into a WebviewState.
     goal_marker: the goal-completion marker to look for in the transcript."""
     nodes = [n for n in root.walk()]
-    prompt = find_prompt(nodes)
-    chat_left = active_chat_left(prompt)
+    prompt = find_prompt(nodes, host_kind=host_kind)
+    chat_left = active_chat_left(prompt, host_kind=host_kind)
     pane_nodes = [n for n in nodes if in_active_pane(n, chat_left)]
     texts = [n.name.strip() for n in pane_nodes if n.type in ("TextControl", "DocumentControl")
              and n.name.strip()]
@@ -1165,28 +1365,42 @@ def read_state(root, goal_marker=None):
     ctx = next((t for t in texts if CONTEXT_PHRASES.search(t)), None)
     joined = "\n".join(texts)
     goal_done = exact_marker(joined, goal_marker)
-    stop = button_by_names(pane_nodes, STOP_NAMES)
+    stop_names = CHATGPT_STOP_NAMES if host_kind == "chatgpt" else STOP_NAMES
+    approve_names = CHATGPT_APPROVE_NAMES if host_kind == "chatgpt" else APPROVE_NAMES
+    reject_names = CHATGPT_REJECT_NAMES if host_kind == "chatgpt" else REJECT_NAMES
+    retry_names = CHATGPT_RETRY_NAMES if host_kind == "chatgpt" else RETRY_NAMES
+    resume_names = CHATGPT_RESUME_NAMES if host_kind == "chatgpt" else RESUME_NAMES
+    send_names = CHATGPT_SEND_NAMES if host_kind == "chatgpt" else {"send message", "send"}
+    stop = button_by_names(pane_nodes, stop_names)
     if stop is None:
-        # The desktop app names it "Stop agent" while a turn is running.
+        # Cline names it "Stop agent"; ChatGPT/Dots may expose "Stop generating"/"Stop streaming".
         stop = next((n for n in pane_nodes if n.type == "ButtonControl" and n.visible
                      and n.name.strip().casefold().startswith("stop ")), None)
     running = any(n.type == "StatusBarControl" and n.name.strip().casefold() == "running"
                   for n in pane_nodes)
-    send_btn = button_by_names(pane_nodes, {"send message", "send"})
+    send_btn = button_by_names(pane_nodes, send_names)
     working_prompt = prompt is not None and "agent is working" in prompt.name.casefold() and send_btn is None
-    reject = button_by_names(pane_nodes, REJECT_NAMES)
-    approve = button_by_names(pane_nodes, APPROVE_NAMES)
-    # An Approve is only an approval prompt when a Reject sits beside it — the
-    # word "approve" also appears in settings prose ("Auto-approve"), never as a
-    # button next to "Reject".
+    typing_busy = False
+    if host_kind == "chatgpt" and prompt is not None:
+        typing_busy = any(
+            n.type == "TextControl" and n.visible
+            and 0 < len(n.name.strip()) <= 64
+            and (prompt.rect[1] - 180) <= n.rect[1] < prompt.rect[1]
+            and n.rect[0] >= chat_left
+            and CHATGPT_BUSY_TEXT_RE.search(n.name.strip())
+            for n in pane_nodes
+        )
+    reject = button_by_names(pane_nodes, reject_names)
+    approve = button_by_names(pane_nodes, approve_names)
+    # An Approve/Allow is only an approval prompt when a Reject/Deny sits beside it.
     if approve and not reject:
         approve = None
     state = WebviewState(
         prompt=prompt,
         approve=approve,
-        retry=button_by_names(pane_nodes, RETRY_NAMES),
-        resume=button_by_names(pane_nodes, RESUME_NAMES),
-        busy=bool(stop) or running or working_prompt,
+        retry=button_by_names(pane_nodes, retry_names),
+        resume=button_by_names(pane_nodes, resume_names),
+        busy=bool(stop) or running or working_prompt or typing_busy,
         limit_phrase=phrase,
         limit_reset=reset,
         context_phrase=ctx,
@@ -1217,11 +1431,11 @@ def next_model(labels, current):
     return labels[index] if index < len(labels) else None
 
 
-def goal_decision(goal, goal_done, sends, max_sends):
+def goal_decision(goal, goal_done, sends, max_sends, unlimited=False):
     """Pure goal-state machine: 'stop_done' | 'stop_cap' | 'continue'."""
     if goal and goal_done:
         return "stop_done"
-    if sends >= max_sends:
+    if not unlimited and sends >= max_sends:
         return "stop_cap"
     return "continue"
 
@@ -1293,6 +1507,7 @@ def read_uia_tree(win):
     started = time.monotonic()
     skip_role_types = frozenset(("TextControl", "ImageControl", "ScrollBarControl",
                                  "ThumbControl", "SeparatorControl"))
+    skipped_transient = 0
     try:
         for i, (ctrl, depth) in enumerate(auto.WalkControl(win, includeTop=False, maxDepth=130)):
             if i > 120000 or time.monotonic() - started > 45:
@@ -1305,7 +1520,11 @@ def read_uia_tree(win):
                             (r.left, r.top, r.right, r.bottom), ctrl,
                             role=role)
             except Exception:
-                raise RuntimeError("Accessibility scan incomplete; no action taken")
+                # Live Electron/ChatGPT DOM animations can vanish a transient child leaf mid-walk.
+                skipped_transient += 1
+                if depth <= 0 or skipped_transient > 15:
+                    raise RuntimeError("Accessibility scan incomplete; no action taken")
+                continue
             while stack[-1][0] >= depth:
                 stack.pop()
             node.parent = stack[-1][1]
@@ -1392,7 +1611,7 @@ class ClineUI:
         if not candidates:
             raise RuntimeError("Select and claim a Cline window first")
         last = None
-        for look in range(2):
+        for look in range(3):
             for hwnd in candidates:
                 try:
                     win = auto.ControlFromHandle(hwnd)
@@ -1408,8 +1627,8 @@ class ClineUI:
                     self._adopt_window(hwnd)
                     return root
                 last = RuntimeError("The host window is covered or minimized")
-            if look == 0:
-                time.sleep(0.7)         # Chromium may still be building the page
+            if look < 2:
+                time.sleep(0.5 if look == 0 else 0.8)  # Chromium/Electron may still be rebuilding AXTree
         raise last or RuntimeError("No host window could be read")
 
     def _adopt_window(self, hwnd):
@@ -1456,11 +1675,34 @@ class ClineUI:
     def _read(self, win):
         return read_uia_tree(win)
 
-    def webview_root(self, root):
-        """The document that looks like the Cline webview: it has an Approve/
-        Retry/Resume button or the composer. Falls back to the largest document."""
+    def webview_root(self, root, host_kind=None):
+        """Locate the Cline webview or ChatGPT/Codex/Dots document inside the window."""
+        if host_kind is None:
+            host_kind = self.worker._host_kind()
         documents = [n for n in root.walk() if n.type == "DocumentControl" and n.visible]
         matches = []
+        if host_kind == "chatgpt":
+            for doc in documents:
+                doc_name = doc.name.strip().casefold()
+                recognized = any(
+                    (n.type in ("EditControl", "ComboBoxControl", "DocumentControl") and n.visible and
+                     CHATGPT_PROMPT_PLACEHOLDERS.match(n.name.strip())) or
+                    (n.type == "ButtonControl" and n.visible and
+                     n.name.strip().casefold() in (CHATGPT_STOP_NAMES | CHATGPT_RESUME_NAMES | {"new chat", "send prompt"}))
+                    for n in doc.walk()
+                )
+                if recognized or any(tok in doc_name for tok in ("chatgpt", "openai dots", "codex")):
+                    matches.append(doc)
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                exact = [d for d in matches if "chatgpt" in d.name.strip().casefold() or "dots" in d.name.strip().casefold()]
+                if len(exact) == 1:
+                    return exact[0]
+                return max(matches, key=lambda d: (d.rect[2] - d.rect[0]) * (d.rect[3] - d.rect[1]))
+            if find_prompt(list(root.walk()), host_kind="chatgpt") is not None:
+                return root
+            return None
         for doc in documents:
             recognized = any(n.type in ("EditControl", "ComboBoxControl") and n.visible and
                              (PROMPT_PLACEHOLDERS.match(n.name.strip()) or
@@ -1488,7 +1730,8 @@ class ClineUI:
         def _do_click():
             self.worker._focus_window(self.worker.hwnd)
             if user32.GetForegroundWindow() != self.worker.hwnd:
-                raise RuntimeError("VS Code is not foreground")
+                label = "ChatGPT/Dots window" if self.worker._host_kind() == "chatgpt" else "VS Code"
+                raise RuntimeError(f"{label} is not foreground")
             if not node.visible or not node.control.IsEnabled or node.control.IsOffscreen:
                 raise RuntimeError("Control is unavailable")
             self.clicks += 1
@@ -1523,22 +1766,35 @@ class ClineUI:
         self._check_send_allowed()
         if self.worker.guard.user_busy():
             raise UserBusyDeferred("User input active")
+        host_kind = self.worker._host_kind()
         cur_prompt_val = self._value(prompt)
         reuse_self_draft = False
-        if cur_prompt_val not in ("", None):
-            if _drafts_match(cur_prompt_val, text):
+        if cur_prompt_val is None or not is_composer_empty(cur_prompt_val, host_kind=host_kind):
+            if cur_prompt_val is not None and _drafts_match(cur_prompt_val, text):
                 reuse_self_draft = True
             else:
                 raise UserBusyDeferred("Composer has an existing draft")
-        try:
-            with _FocusCoordinator():
+        with _FocusCoordinator():
+            try:
                 self.worker._focus_window(self.worker.hwnd)
-                self.click(prompt, lock_focus=False)
-                return self._complete_send(prompt, text, reuse_self_draft)
-        except BeforeWriteDeferred:
-            raise
-        except RuntimeError as exc:
-            raise BeforeWriteDeferred(str(exc)) from exc
+                if host_kind == "chatgpt":
+                    # Avoid blind coordinate clicks hitting overlapping popups (e.g. "Sign In to Arc");
+                    # prefer UIA SetFocus directly on the verified ProseMirror EditControl first.
+                    try:
+                        prompt.control.SetFocus()
+                        time.sleep(0.2)
+                    except Exception:
+                        pass
+                    if self._focused_editor(prompt) is None:
+                        self.worker._focus_window(self.worker.hwnd)
+                        self.click(prompt, lock_focus=False)
+                else:
+                    self.click(prompt, lock_focus=False)
+            except BeforeWriteDeferred:
+                raise
+            except RuntimeError as exc:
+                raise BeforeWriteDeferred(str(exc)) from exc
+            return self._complete_send(prompt, text, reuse_self_draft)
 
     def _complete_send(self, prompt, text, reuse_self_draft):
         import uiautomation as auto
@@ -1548,6 +1804,8 @@ class ClineUI:
         for attempt in range(2):
             if attempt:
                 self._check_send_allowed()
+                if user32.GetForegroundWindow() != self.worker.hwnd:
+                    self.worker._focus_window(self.worker.hwnd)
                 if user32.GetForegroundWindow() != self.worker.hwnd:
                     break
                 try:
@@ -1568,9 +1826,15 @@ class ClineUI:
         if editor is None:
             raise BeforeWriteDeferred("Composer focus not verified; no text written")
         from types import SimpleNamespace
+        host_kind = self.worker._host_kind()
         field = SimpleNamespace(control=editor)
-        if not reuse_self_draft and (self._value(field) != "" or self._value(prompt) not in ("", None)):
-            raise RuntimeError("Composer contains a draft or value is unreadable")
+        field_val = self._value(field)
+        wrap_val = self._value(prompt)
+        if not reuse_self_draft and (
+            field_val is None or not is_composer_empty(field_val, host_kind=host_kind)
+            or wrap_val is None or not is_composer_empty(wrap_val, host_kind=host_kind)
+        ):
+            raise BeforeWriteDeferred("Composer contains a draft or value is unreadable")
         self._check_send_allowed()
         current = self._focused_editor(prompt)
         if current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId()):
@@ -1578,31 +1842,37 @@ class ClineUI:
         if not reuse_self_draft:
             # From here on any failure is uncertain: do not auto-retry or erase a draft.
             wrote_value = False
-            try:
-                pattern = editor.GetValuePattern()
-                writable = pattern is not None and not pattern.IsReadOnly
-            except Exception:
-                writable = False
-            if writable:
+            # ProseMirror/contenteditable in ChatGPT Desktop expects real paste events
+            # rather than UIA ValuePattern.SetValue so React enables the Send button.
+            if host_kind != "chatgpt":
                 try:
-                    pattern.SetValue(text)
-                    wrote_value = True
-                    self.worker.guard.mark_own_input()
-                except Exception as exc:
-                    raise RuntimeError("Text write outcome uncertain; inspect the draft") from exc
+                    pattern = editor.GetValuePattern()
+                    writable = pattern is not None and not pattern.IsReadOnly
+                except Exception:
+                    writable = False
+                if writable:
+                    try:
+                        pattern.SetValue(text)
+                        wrote_value = True
+                        self.worker.guard.mark_own_input()
+                    except Exception as exc:
+                        raise RuntimeError("Text write outcome uncertain; inspect the draft") from exc
             if not wrote_value:
                 if not set_clipboard_text(text):
-                    raise RuntimeError("Could not paste the message")
+                    raise BeforeWriteDeferred("Could not paste the message")
                 self.worker.guard.mark_own_input()
-                auto.SendKeys("^v", interval=0.01, waitTime=0.12)
+                auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.12)
         matched = False
-        for _ in range(6):
+        # Electron/ProseMirror UIA ValuePattern can lag 0.8-2.0s committing ~2KB pastes with URL pills.
+        for _ in range(25):
             if _drafts_match(self._value(field), text) or _drafts_match(self._value(prompt), text):
                 matched = True
                 break
             time.sleep(0.1)
         if not matched:
             raise RuntimeError("Composer holds a different draft; not pressing Enter")
+        if host_kind == "chatgpt" and not reuse_self_draft:
+            time.sleep(0.15)
         w = self.worker
         current = self._focused_editor(prompt)
         if (w._stop_event.is_set() or not w.cmds.empty() or not w.claim or
@@ -1632,6 +1902,12 @@ def _norm_draft(text):
     return re.sub(r"\r\n?|\r", "\n", (text or "")).replace("\u00a0", " ").strip()
 
 
+def _strip_prosemirror_md(text):
+    # ProseMirror renders inline markdown delimiters (`code`, **bold**, __em__) into rich nodes on paste.
+    s = re.sub(r"`|\*\*|__", "", text or "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _drafts_match(observed, expected):
     norm_obs = _norm_draft(observed)
     norm_exp = _norm_draft(expected)
@@ -1641,12 +1917,17 @@ def _drafts_match(observed, expected):
         return False
     col_obs = re.sub(r"\s+", " ", norm_obs)
     col_exp = re.sub(r"\s+", " ", norm_exp)
-    return col_obs == col_exp
+    if col_obs == col_exp:
+        return True
+    if len(col_exp) >= 40 and _strip_prosemirror_md(norm_obs) == _strip_prosemirror_md(norm_exp):
+        return True
+    return False
 
 
-def assistant_anchors(doc, chat_left=0):
+def assistant_anchors(doc, chat_left=0, host_kind="cline"):
+    prefixes = CHATGPT_ANCHOR_PREFIXES if host_kind == "chatgpt" else ("copy assistant message",)
     return [n for n in doc.walk() if in_active_pane(n, chat_left) and n.type == "ButtonControl" and
-            n.name.strip().casefold().startswith("copy assistant message")]
+            n.name.strip().casefold().startswith(prefixes)]
 
 
 def current_error_texts(doc, state):
@@ -1698,12 +1979,12 @@ def apply_current_errors(doc, state):
     return state
 
 
-def fresh_session_candidate(doc, state, draft):
+def fresh_session_candidate(doc, state, draft, host_kind="cline"):
     """Conservative UI evidence: no prior turns, no pending action, empty composer."""
     chat_left = active_chat_left(state.prompt) if state is not None else 0
     return bool(doc is not None and state.prompt is not None and draft == "" and
-                not assistant_anchors(doc, chat_left) and not any(in_active_pane(n, chat_left) and n.type == "ButtonControl" and
-                    n.name.strip().casefold().startswith(("copy user message", "edit user message"))
+                not assistant_anchors(doc, chat_left, host_kind=host_kind) and not any(in_active_pane(n, chat_left) and n.type == "ButtonControl" and
+                    n.name.strip().casefold().startswith(("copy user message", "edit user message", "edit message"))
                     for n in doc.walk()) and not (state.busy or state.approve or
                     state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error))
 
@@ -1723,18 +2004,61 @@ def read_checkpoint(path):
         return ""
 
 
-def last_assistant_text(doc, prompt):
+def _inside_profile_button(node):
+    return any(
+        a.type == "ButtonControl" and "profile" in a.name.casefold()
+        for a in node.ancestors()
+    )
+
+
+def last_assistant_text(doc, prompt, host_kind="cline"):
     """The newest assistant message's text: transcript controls between the last
-    'Copy assistant message' button and the composer."""
-    chat_left = active_chat_left(prompt)
-    copies = assistant_anchors(doc, chat_left)
-    if not copies:
-        return ""
-    anchor = max(copies, key=lambda n: n.rect[1])
+    assistant copy/feedback button (or Dots speaker header) and the composer."""
+    chat_left = active_chat_left(prompt, host_kind=host_kind)
     bottom = prompt.rect[1] if prompt is not None else 10 ** 6
-    parts = [n.name.strip() for n in doc.walk()
-             if in_active_pane(n, chat_left) and n.type == "TextControl" and n.name.strip()
-             and anchor.rect[1] < n.rect[1] < bottom]
+    copies = assistant_anchors(doc, chat_left, host_kind=host_kind)
+    if copies:
+        anchor = max(copies, key=lambda n: n.rect[1])
+        parts = [n.name.strip() for n in doc.walk()
+                 if in_active_pane(n, chat_left) and n.type == "TextControl" and n.name.strip()
+                 and anchor.rect[1] < n.rect[1] < bottom]
+    elif host_kind == "chatgpt" and prompt is not None:
+        # OpenAI Dots view (e.g. Job2) omits Copy/Good/Bad buttons, places
+        # speaker headers ~50px left of the composer, and can keep newer messages
+        # rendered below prompt.rect[1] when the transcript isn't scrolled down.
+        def _in_composer_box(node):
+            l, t, r, b = node.rect
+            pl, pt, pr, pb = prompt.rect
+            return (
+                node is prompt
+                or (t >= pt - 8 and b <= pb + 8 and l >= pl - 50 and r <= pr + 50)
+                or node.name.strip().casefold() in CHATGPT_PLACEHOLDER_VALUES
+            )
+
+        pane_texts = [
+            n for n in doc.walk()
+            if in_active_pane(n, chat_left) and n.type == "TextControl" and n.name.strip()
+            and not _inside_profile_button(n) and not _in_composer_box(n)
+        ]
+        user_ys = [n.rect[1] for n in pane_texts if n.name.strip().casefold() == "you"]
+        last_user_y = max(user_ys) if user_ys else -10 ** 9
+        left_edge = prompt.rect[0] - 40
+        speakers = [
+            n for n in pane_texts
+            if n.rect[0] < left_edge and n.rect[1] > last_user_y
+            and n.name.strip().casefold() != "you"
+        ]
+        if not speakers:
+            return ""
+        start_y = min(s.rect[1] for s in speakers)
+        parts = [
+            n.name.strip() for n in pane_texts
+            if n.rect[1] >= start_y
+            and n.rect[0] >= left_edge
+            and n.name.strip().casefold() != "you"
+        ]
+    else:
+        return ""
     deduped = []
     for part in parts:
         if not deduped or deduped[-1] != part:
@@ -1832,14 +2156,39 @@ class MonitorWorker(threading.Thread):
             pass
 
     def _enum_windows(self):
-        return enum_vscode_windows()
+        mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+        include_browser = bool(self.cfg.get("watch_browser_chatgpt", True)) and mode != "cline"
+        wins = enum_vscode_windows(include_browser_chatgpt=include_browser)
+        return filter_windows_for_mode(wins, mode)
+
+    def _host_kind(self, hwnd=None):
+        mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+        target = hwnd if hwnd is not None else getattr(self, "hwnd", None)
+        if target:
+            try:
+                pid = ctypes.wintypes.DWORD()
+                user32.GetWindowThreadProcessId(target, ctypes.byref(pid))
+                exe = process_exe_name(pid.value)
+                if exe:
+                    title = self._window_title(target)
+                    return host_kind_for_exe(exe, title)
+            except Exception:
+                pass
+        if mode in ("chatgpt", "cline"):
+            return mode
+        return "cline"
+
+    def _is_unlimited(self):
+        return is_unlimited_mode(self.cfg, self._host_kind())
 
     def _pick_window(self, wins):
-        free = [(hwnd, title) for hwnd, title, _ in wins if not claimed(hwnd)]
+        mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+        proj = str(self.cfg.get("project_name") or "").strip().casefold()
+        scoped = filter_windows_for_mode(wins, "cline" if (proj and mode == "auto") else mode)
+        free = [(hwnd, title) for hwnd, title in ((w[0], w[1]) for w in scoped) if not claimed(hwnd)]
         if not free:
             return None
-        proj = str(self.cfg.get("project_name") or "").strip().casefold()
-        if proj:
+        if proj and mode != "chatgpt":
             for hwnd, title in free:
                 if proj in title.casefold():
                     return hwnd
@@ -1847,6 +2196,8 @@ class MonitorWorker(threading.Thread):
             if len(free) > 1:
                 import uiautomation as auto
                 for hwnd, _ in free:
+                    if self._host_kind(hwnd) == "chatgpt":
+                        continue
                     try:
                         root = read_uia_tree(auto.ControlFromHandle(hwnd))
                         doc = self.ui.webview_root(root)
@@ -1872,6 +2223,8 @@ class MonitorWorker(threading.Thread):
             return ""
 
     def _workspace_ok(self, state):
+        if self._host_kind() == "chatgpt":
+            return True
         proj = str(self.cfg.get("project_name") or "").strip().casefold()
         if not proj:
             return True
@@ -1965,6 +2318,8 @@ class MonitorWorker(threading.Thread):
         return find_cline_cli(self.cfg.get("headless_cli_path", ""))
 
     def _headless_ready(self):
+        if self._host_kind() == "chatgpt":
+            return False
         return bool(self.cfg.get("headless_attach") and self._workspace_dir() and self._headless_cli())
 
     def _release_slot(self):
@@ -2064,11 +2419,18 @@ class MonitorWorker(threading.Thread):
     def _begin(self):
         if self.state != self.IDLE:
             return
+        mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+        if self.hwnd and host_mode_mismatch(mode, self._host_kind(self.hwnd)):
+            self.log(f"Refusing mismatched window hwnd={self.hwnd} ({self._host_kind(self.hwnd)}) for host_mode={mode}.", "warn")
+            self.hwnd = None
         if not self.hwnd:
             wins = self._enum_windows()
             if wins:
                 self.hwnd = self._pick_window(wins)
                 self.emit("windows", [(h, t) for h, t, _ in wins])
+        if self.hwnd and host_mode_mismatch(mode, self._host_kind(self.hwnd)):
+            self.log(f"Refusing mismatched window hwnd={self.hwnd} ({self._host_kind(self.hwnd)}) for host_mode={mode}.", "warn")
+            self.hwnd = None
         if not self.hwnd:
             if self._headless_ready():
                 if not self.headless_claim:
@@ -2077,7 +2439,9 @@ class MonitorWorker(threading.Thread):
                     self.log("Another watcher is already attached headlessly to this workspace.", "warn")
                     return
             else:
-                self.log("No Cline window found; open one with the Cline panel first.", "warn")
+                msg = ("No ChatGPT / Dots window found; open ChatGPT/Dots first (Cline/VS Code excluded)."
+                       if mode == "chatgpt" else "No Cline window found; open one with the Cline panel first.")
+                self.log(msg, "warn")
                 return
         elif not self.claim and not self._claim():
             self.log("Another copy of this tool is already watching that window.", "warn")
@@ -2121,7 +2485,8 @@ class MonitorWorker(threading.Thread):
         if delay <= 0:
             self.state = self.MONITORING
             if self.hwnd:
-                self.log(f"Watching the selected Cline host (hwnd={self.hwnd}).")
+                label = "ChatGPT / Dots" if self._host_kind() == "chatgpt" else "Cline"
+                self.log(f"Watching the selected {label} host (hwnd={self.hwnd}).")
             else:
                 self.log(f"Attached headlessly to {self._workspace_dir()} via cline-cli.exe.")
         else:
@@ -2165,17 +2530,18 @@ class MonitorWorker(threading.Thread):
         if self.state == self.STARTING and time.monotonic() >= self.start_deadline:
             self.state = self.MONITORING
             if self.hwnd:
-                self.log(f"Watching the selected Cline host (hwnd={self.hwnd}).")
+                label = "ChatGPT / Dots" if self._host_kind() == "chatgpt" else "Cline"
+                self.log(f"Watching the selected {label} host (hwnd={self.hwnd}).")
             else:
                 self.log(f"Attached headlessly to {self._workspace_dir()} via cline-cli.exe.")
         if self.state != self.MONITORING or (self.hwnd is None and self.headless_claim is None):
             return
         if self.run_deadline is not None and time.monotonic() >= self.run_deadline:
-            if self.cfg.get("_cli_autostart") and self.cfg.get("auto_continue") and not self.cfg.get("dry_run") and self.cfg.get("auto_extend_autostart", True):
+            if (self._is_unlimited() or self.cfg.get("_cli_autostart")) and self.cfg.get("auto_continue") and not self.cfg.get("dry_run") and self.cfg.get("auto_extend_autostart", True):
                 self.run_deadline = time.monotonic() + 60 * self.cfg.get("max_run_minutes", 360)
-                self.log("Extended autostart watch window cleanly.")
+                self.log("Extended watch window cleanly.")
             else:
-                self.log("Watch deadline reached; stopping without interrupting Cline.", "warn")
+                self.log("Watch deadline reached; stopping without interrupting active chat.", "warn")
                 self._stop_watching()
                 return
         if time.monotonic() < self.next_scan:
@@ -2196,6 +2562,8 @@ class MonitorWorker(threading.Thread):
 
     def _run_supervisor_maintenance(self, force_cleanup=False):
         """Auto-cleanup tabs/RAM and restart CDP Chrome 9333 before waking Cline."""
+        if self._host_kind() == "chatgpt":
+            return
         if self.cfg.get("dry_run") or not self.cfg.get("intelligent_supervision", True):
             return
         ws = self._workspace_dir()
@@ -2203,21 +2571,51 @@ class MonitorWorker(threading.Thread):
             return
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         now = time.monotonic()
-        low_ram = self.free_ram_mib is not None and self.free_ram_mib < max(
-            int(self.cfg.get("second_lane_min_ram_mib", 900) or 900),
-            int(self.cfg.get("minimum_free_ram_mib", 650)),
-        )
-        if (force_cleanup or low_ram) and (now - getattr(self, "_last_cleanup_at", 0.0) >= 240.0):
+        min_cfg = int(self.cfg.get("minimum_free_ram_mib", 650) or 650)
+        low_ram = self.free_ram_mib is not None and self.free_ram_mib < min_cfg
+        periodic_hygiene = (now - getattr(self, "_last_cleanup_at", 0.0)) >= 480.0
+        if (force_cleanup or low_ram or periodic_hygiene) and (now - getattr(self, "_last_cleanup_at", 0.0) >= 240.0):
             self._last_cleanup_at = now
             cleanup_script = os.path.join(ws, "scratch", "cu-cleanup.mjs")
             if os.path.isfile(cleanup_script):
                 try:
-                    subprocess.run(["node", cleanup_script, "--tabs", "--scratch", "--ram", "--max-tabs", "6"], cwd=ws, timeout=18, creationflags=no_win, capture_output=True)
+                    subprocess.run(["node", cleanup_script, "--tabs", "--scratch", "--queue", "--ram", "--max-tabs", "8"], cwd=ws, timeout=22, creationflags=no_win, capture_output=True)
                     sampled = _sample_free_ram_mib()
                     if sampled is not None:
                         self.free_ram_mib = sampled
-                        self.low_ram = sampled < int(self.cfg.get("minimum_free_ram_mib", 1400))
+                        self.low_ram = sampled < min_cfg
                     self.log(f"Supervisor cleanup freed RAM -> {self.free_ram_mib} MiB free.")
+                except Exception:
+                    pass
+        if not force_cleanup and (now - getattr(self, "_last_unpark_harvest_at", 0.0)) >= 900.0:
+            self._last_unpark_harvest_at = now
+            batch_script = os.path.join(ws, "scratch", "cu-run-batch.mjs")
+            if os.path.isfile(batch_script):
+                try:
+                    subprocess.run(["node", batch_script, "--unpark-fixable", "--unpark-sr", "--unpark-otp"], cwd=ws, timeout=20, creationflags=no_win, capture_output=True)
+                    p = subprocess.run(["node", batch_script, "--list", "--limit", "15", "--include-remote"], cwd=ws, timeout=10, creationflags=no_win, capture_output=True, text=True)
+                    m_cnt = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", p.stdout or "")
+                    if m_cnt and int(m_cnt.group(1)) < 12 and (now - getattr(self, "_last_harvest_at", 0.0)) >= 1500.0:
+                        self._last_harvest_at = now
+                        tsx_cli = os.path.join(ws, "node_modules", "tsx", "dist", "cli.mjs")
+                        harvest_script = os.path.join(ws, "scripts", "harvest-100-hourly-jobs.ts")
+                        if os.path.isfile(tsx_cli) and os.path.isfile(harvest_script):
+                            h_env = dict(os.environ)
+                            h_env["HARVEST_MAX_BOARDS"] = "300"
+                            h_env["HARVEST_SKIP_WORKDAY"] = "1"
+                            subprocess.run(["node", tsx_cli, harvest_script], cwd=ws, env=h_env, timeout=75, creationflags=no_win, capture_output=True)
+                            self.log("Supervisor replenished fast-ATS Quant/Tier-1 queue (pool was < 12).")
+                except Exception:
+                    pass
+        if not force_cleanup and (now - getattr(self, "_last_outreach_at", 0.0)) >= 7200.0:
+            self._last_outreach_at = now
+            tsx_cli = os.path.join(ws, "node_modules", "tsx", "dist", "cli.mjs")
+            outreach_script = os.path.join(ws, "scripts", "send-outreach-batch.ts")
+            if os.path.isfile(tsx_cli) and os.path.isfile(outreach_script):
+                try:
+                    p_out = subprocess.run(["node", tsx_cli, outreach_script, "--send", "--limit", "3"], cwd=ws, timeout=60, creationflags=no_win, capture_output=True, text=True)
+                    if p_out.returncode == 0 and re.search(r"\[SENT\]", p_out.stdout or "", re.I):
+                        self.log("Supervisor sent bounded Quant/Tier-1 outreach follow-up batch (cap<=12/day).")
                 except Exception:
                     pass
         try:
@@ -2225,7 +2623,8 @@ class MonitorWorker(threading.Thread):
                 chrome_up = True
         except OSError:
             chrome_up = False
-        if not chrome_up and (self.free_ram_mib is None or self.free_ram_mib >= 1200):
+        chrome_floor = max(min_cfg + 100, 720)
+        if not chrome_up and (self.free_ram_mib is None or self.free_ram_mib >= chrome_floor):
             launch_script = os.path.join(ws, "scratch", "cu-launch2.mjs")
             if os.path.isfile(launch_script):
                 try:
@@ -2237,6 +2636,8 @@ class MonitorWorker(threading.Thread):
 
     def _collect_supervisor_guidance(self, tail=""):
         """Collect concise goal/pool telemetry and detect repeat idle stalls for Cline guidance."""
+        if self._host_kind() == "chatgpt":
+            return "", False
         ws = self._workspace_dir()
         if not ws or not self.cfg.get("intelligent_supervision", True):
             return "", False
@@ -2267,11 +2668,13 @@ class MonitorWorker(threading.Thread):
             batch_script = os.path.join(ws, "scratch", "cu-run-batch.mjs")
             if os.path.isfile(batch_script):
                 try:
-                    p = subprocess.run(["node", batch_script, "--list", "--limit", "3", "--include-remote"], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
+                    p = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote"], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
                     out = p.stdout or ""
                     m_cnt = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", out)
-                    if m_cnt and int(m_cnt.group(1)) == 0:
-                        notes.append("pool=0 -> run `--unpark-fixable --unpark-sr --unpark-otp` & harvest first!")
+                    if m_cnt:
+                        notes.append(f"fast_eligible={m_cnt.group(1)}")
+                        if int(m_cnt.group(1)) == 0:
+                            notes.append("pool=0 -> run harvest with HARVEST_MAX_BOARDS=300 first!")
                 except Exception:
                     pass
             self._last_sup_guidance_at = now_m
@@ -2280,7 +2683,7 @@ class MonitorWorker(threading.Thread):
             cached_notes, goal_done_ext = getattr(self, "_last_sup_guidance_val", ([], False))
             notes = list(cached_notes) if isinstance(cached_notes, list) else []
         if tail:
-            row_ids = re.findall(r"(?:harvest|autoaply|hunt)_[0-9]+_[a-z0-9]+", tail)
+            row_ids = re.findall(r"(?:best|harvest|autoaply|hunt)_[0-9]+_[a-z0-9]+", tail)
             sig = "|".join(sorted(set(row_ids[:3])))
             if sig and sig == getattr(self, "_stalled_tail_hash", ""):
                 self._stalled_tail_repeats = getattr(self, "_stalled_tail_repeats", 0) + 1
@@ -2396,6 +2799,11 @@ class MonitorWorker(threading.Thread):
                     pass
         if wall_timed_out[0] and not any("timed out" in str(e).lower() for e in errors):
             errors.append(f"run timed out after {timeout_s}s")
+        tail_snip = (done_text or last_assistant or "").strip()
+        if not tail_snip and errors:
+            tail_snip = " ".join(str(e) for e in errors[-2:])
+        if tail_snip:
+            self._last_headless_tail = tail_snip[-4000:]
         if self._stop_event.is_set():
             return
         goal_marker = str(self.cfg.get("goal_done_marker") or "GOAL REACHED")
@@ -2527,7 +2935,7 @@ class MonitorWorker(threading.Thread):
         if not ok_slot:
             return False
         lane2_ats = str(self.cfg.get("lane2_ats") or "smartrecruiters,lever,breezy").strip()
-        sup_note, goal_done_ext = self._collect_supervisor_guidance("")
+        sup_note, goal_done_ext = self._collect_supervisor_guidance(getattr(self, "_last_headless_tail", ""))
         if goal_done_ext:
             _SLOT_GATE.release(os.getpid(), self.hwnd or 0, lane=1)
             return False
@@ -2624,7 +3032,7 @@ class MonitorWorker(threading.Thread):
                 self.emit("status", dict(action="ram_wait", busy=False, limit=f"Free RAM {self.free_ram_mib} MiB — waiting", reset=None))
                 return
         self._run_supervisor_maintenance(force_cleanup=False)
-        sup_note, goal_done_ext = self._collect_supervisor_guidance("")
+        sup_note, goal_done_ext = self._collect_supervisor_guidance(getattr(self, "_last_headless_tail", ""))
         if goal_done_ext:
             self.log("Supervisor verified goal already reached; stopping watcher cleanly.")
             self._stop_watching()
@@ -2669,6 +3077,11 @@ class MonitorWorker(threading.Thread):
         if self._headless_thread is not None and self._headless_thread.is_alive():
             self.emit("status", dict(action="headless_running", busy=True, limit="Headless turn running", reset=None))
             return
+        mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+        if self.hwnd and host_mode_mismatch(mode, self._host_kind(self.hwnd)):
+            self.log(f"Refusing mismatched host window (hwnd={self.hwnd}, actual={self._host_kind(self.hwnd)}, mode={mode}); stopping.", "warn")
+            self._stop_watching()
+            return
         if self.hwnd is None:
             if self._headless_ready():
                 self._tick_headless("no_host_window")
@@ -2686,15 +3099,25 @@ class MonitorWorker(threading.Thread):
                 self.log(f"Host window (hwnd={self.hwnd}) is on an inactive Virtual Desktop — switch desktop (Win+Ctrl+Right/Left) so UIA can read.", "warn")
             self.emit("status", dict(action="host_cloaked", busy=None, limit="On inactive Virtual Desktop — switch desktop", reset=None))
             return
+        host_kind_early = self._host_kind()
+        host_label = "ChatGPT / Dots host" if host_kind_early == "chatgpt" else "Cline host"
+        short_host = "ChatGPT / Dots" if host_kind_early == "chatgpt" else "Cline"
         if self.hwnd and user32.IsIconic(self.hwnd):
             if self._headless_ready():
                 self._release_slot()
                 self._tick_headless("host_minimized")
                 return
             if self.cfg.get("restore_minimized_when_idle") and not self.guard.user_busy():
+                import uiautomation as auto
                 user32.ShowWindow(self.hwnd, 9)  # SW_RESTORE
-                time.sleep(0.5)
-                self.log("Restored minimized Cline host while idle so UIA can inspect.")
+                time.sleep(0.9)
+                try:
+                    wake_accessibility(auto.ControlFromHandle(self.hwnd))
+                except Exception:
+                    pass
+                self.log(f"Restored minimized {host_label} while idle so UIA can inspect.")
+                if user32.IsIconic(self.hwnd):
+                    return
             else:
                 now = time.monotonic()
                 if now - getattr(self, "_last_hidden_warn_at", 0.0) >= 120.0:
@@ -2716,9 +3139,16 @@ class MonitorWorker(threading.Thread):
                 self._tick_headless("host_hidden")
                 return
             if self.cfg.get("restore_minimized_when_idle") and not self.guard.user_busy():
+                import uiautomation as auto
                 user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE reveals tray-hidden Tauri window
-                time.sleep(0.5)
-                self.log("Revealed tray-hidden Cline host while idle so UIA can inspect.")
+                time.sleep(0.9)
+                try:
+                    wake_accessibility(auto.ControlFromHandle(self.hwnd))
+                except Exception:
+                    pass
+                self.log(f"Revealed tray-hidden {host_label} while idle so UIA can inspect.")
+                if not user32.IsWindowVisible(self.hwnd):
+                    return
             else:
                 now = time.monotonic()
                 if now - getattr(self, "_last_hidden_warn_at", 0.0) >= 120.0:
@@ -2742,18 +3172,20 @@ class MonitorWorker(threading.Thread):
                 now = time.monotonic()
                 if now - getattr(self, "_last_hidden_warn_at", 0.0) >= 120.0:
                     self._last_hidden_warn_at = now
-                    self.log(f"Host window (hwnd={self.hwnd}) UIA unavailable ({msg_exc}) — keep Cline visible so UIA can read & hand over.", "warn")
+                    self.log(f"Host window (hwnd={self.hwnd}) UIA unavailable ({msg_exc}) — keep {short_host} visible so UIA can read & hand over.", "warn")
                 self.emit("status", dict(action="host_hidden", busy=None, limit="Host covered/UIA incomplete — keep visible", reset=None))
                 return
             raise
+        host_kind = self._host_kind()
+        unlimited = self._is_unlimited()
         doc = self.ui.webview_root(root)
         if doc is None:
             if self._headless_ready():
                 self._release_slot()
                 self._tick_headless("no_webview")
             return
-        state = read_state(doc, self.cfg.get("goal_done_marker"))
-        tail = last_assistant_text(doc, state.prompt) if state.prompt is not None else ""
+        state = read_state(doc, self.cfg.get("goal_done_marker"), host_kind=host_kind)
+        tail = last_assistant_text(doc, state.prompt, host_kind=host_kind) if state.prompt is not None else ""
         state = refine_state(state, tail, self.cfg.get("goal_done_marker"))
         state = apply_current_errors(doc, state)
         pct_limit = int(self.cfg.get("handover_context_pct", 0) or 0)
@@ -2789,8 +3221,13 @@ class MonitorWorker(threading.Thread):
             action=action, busy=state.busy, limit=state.limit_phrase,
             reset=str(state.limit_reset) if state.limit_reset else None,
             context=state.context_phrase))
-        decision = goal_decision(self.cfg.get("goal", ""), state.goal_done and self.goal_acknowledged and not (state.busy or state.retry or state.resume or state.approve or state.limit_phrase or state.context_phrase or state.auth_error),
-                                 self.goal_sends, self.cfg.get("goal_max_sends", 30))
+        decision = goal_decision(
+            self.cfg.get("goal", ""),
+            state.goal_done and self.goal_acknowledged and not (state.busy or state.retry or state.resume or state.approve or state.limit_phrase or state.context_phrase or state.auth_error),
+            self.goal_sends,
+            self.cfg.get("goal_max_sends", 30),
+            unlimited=unlimited,
+        )
         if decision == "stop_done":
             self.log("Goal marker observed; stopping watcher. Verify acceptance evidence independently.")
             self._stop_watching()
@@ -2801,19 +3238,21 @@ class MonitorWorker(threading.Thread):
             self._stop_watching()
             return
         if state.busy:
-            try:
-                _SLOT_GATE.acquire(os.getpid(), self.hwnd, max_slots=int(self.cfg.get("max_concurrent_requests", 2)))
-            except Exception:
-                pass
+            if host_kind != "chatgpt":
+                try:
+                    _SLOT_GATE.acquire(os.getpid(), self.hwnd, max_slots=int(self.cfg.get("max_concurrent_requests", 2)))
+                except Exception:
+                    pass
             now_mono = time.monotonic()
             if self.busy_since is None or tail != self.busy_tail:
                 self.busy_since = now_mono
                 self.busy_tail = tail
             max_busy = int(self.cfg.get("max_busy_minutes", 0) or 0)
             if max_busy > 0 and (now_mono - self.busy_since) >= max_busy * 60:
+                stop_names = (CHATGPT_STOP_NAMES if host_kind == "chatgpt" else {"stop agent", "stop task", "stop"})
                 stop_btn = button_by_names(
                     [n for n in doc.walk() if in_active_pane(n, active_chat_left(state.prompt))],
-                    {"stop agent", "stop task", "stop"},
+                    stop_names,
                 )
                 if stop_btn is not None:
                     self.log("Task stalled busy for %d min (ctx=%s%%); stopping turn to unstick." % (
@@ -2846,7 +3285,7 @@ class MonitorWorker(threading.Thread):
                 self.log("Context exhausted; enable tested handover or recover manually.", "warn")
                 self._stop_watching()
             return
-        if action in ("resume", "retry", "send") and not self.cfg.get("dry_run"):
+        if action in ("resume", "retry", "send") and not self.cfg.get("dry_run") and host_kind != "chatgpt":
             max_slots = int(self.cfg.get("max_concurrent_requests", 2))
             ok_slot, active_cnt = _SLOT_GATE.acquire(os.getpid(), self.hwnd, max_slots=max_slots)
             if not ok_slot:
@@ -2919,16 +3358,32 @@ class MonitorWorker(threading.Thread):
 
     def _handle_limit(self, state):
         now = dt.datetime.now()
-        if self.limit_seen_at is None:
+        unlimited = self._is_unlimited()
+        first_seen = self.limit_seen_at is None
+        if first_seen:
             self.limit_seen_at = now
         if self.reset_at is None:
-            if self.cfg.get("freeinference_daily_reset") and re.search(r"daily cost quota exceeded|daily quota exceeded|daily_quota_exceeded", state.limit_phrase or "", re.I):
+            if not unlimited and self.cfg.get("freeinference_daily_reset") and re.search(r"daily cost quota exceeded|daily quota exceeded|daily_quota_exceeded", state.limit_phrase or "", re.I):
                 utc = dt.datetime.now(dt.timezone.utc)
                 self.reset_at = (utc + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone().replace(tzinfo=None)
             else:
                 self.reset_at = state.limit_reset
+        if first_seen:
+            if self.reset_at is not None:
+                self.log(f"Usage/dots limit detected; pausing until {self.reset_at:%Y-%m-%d %H:%M} reset.", "warn")
+            else:
+                self.log("Usage/dots limit detected; waiting for cooldown/reset.", "warn")
         if self.reset_at is None:
-            if now - self.limit_seen_at >= dt.timedelta(minutes=self.cfg.get("max_unknown_limit_minutes", 30)):
+            if unlimited:
+                # ChatGPT/Dots unlimited: avoid stopping on ambiguous/quoted limit notices; cool down and retry.
+                wait_min = min(5, max(1, int(self.cfg.get("max_unknown_limit_minutes", 30))))
+                if now - self.limit_seen_at >= dt.timedelta(minutes=wait_min):
+                    self.limit_phrase = self.limit_reset = self.reset_at = self.limit_seen_at = None
+                    if state.retry is not None and self.cfg.get("auto_retry"):
+                        self._handle_retry(state.retry, state)
+                    elif not state.approve and not state.resume and state.prompt:
+                        self._send_resume_message()
+            elif now - self.limit_seen_at >= dt.timedelta(minutes=self.cfg.get("max_unknown_limit_minutes", 30)):
                 self.log("Limit reset unknown; stopping instead of retrying blindly.", "warn")
                 self._stop_watching()
         elif now >= self.reset_at + dt.timedelta(seconds=self.cfg.get("send_delay_after_reset_s", 60)):
@@ -2939,12 +3394,17 @@ class MonitorWorker(threading.Thread):
 
     def _handle_send(self, state):
         now = time.monotonic()
+        quiet_s = int(self.cfg.get("idle_quiet_s", 180) or 0)
         if self.idle_since is None:
             self.idle_since = now
-        quiet_s = self.cfg.get("idle_quiet_s", 180)
+            if quiet_s > 0:
+                self.log(f"Task idle; waiting {quiet_s} s before sending continue message.")
         if now >= self.focus_retry_at and now - self.idle_since >= quiet_s:
             self.log(f"Task idle for {quiet_s} s; sending the continue message.")
             self._send_message()
+        else:
+            rem_s = max(0, int(quiet_s - (now - self.idle_since) + 0.999))
+            self.emit("status", dict(action="send", busy=False, limit=f"in {rem_s}s", reset=None))
 
     def _send_resume_message(self):
         self.log("Limit reset; sending the resume message.")
@@ -2959,9 +3419,13 @@ class MonitorWorker(threading.Thread):
             self.log("No window selected.", "warn")
             return
         try:
+            mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+            host_kind = self._host_kind()
+            if self.hwnd and host_mode_mismatch(mode, host_kind):
+                raise BeforeWriteDeferred(f"Refusing send into mismatched host ({host_kind} != {mode})")
             root = self.ui.snapshot()
             doc = self.ui.webview_root(root)
-            state = read_state(doc) if doc is not None else WebviewState()
+            state = read_state(doc, host_kind=host_kind) if doc is not None else WebviewState()
         except Exception as exc:
             self.log(f"Cannot read the window: {exc}", "warn")
             return
@@ -2980,11 +3444,15 @@ class MonitorWorker(threading.Thread):
             self.emit("status", dict(action="network_wait", busy=False, limit="Network offline — waiting", reset=None))
             return False
         try:
+            mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+            host_kind = self._host_kind()
+            if self.hwnd and host_mode_mismatch(mode, host_kind):
+                raise BeforeWriteDeferred(f"Refusing send into mismatched host ({host_kind} != {mode})")
             root = self.ui.snapshot()
             doc = self.ui.webview_root(root)
             if doc is None:
-                raise RuntimeError("Cline webview not found")
-            state = read_state(doc, self.cfg.get("goal_done_marker"))
+                raise RuntimeError("ChatGPT/Dots view not found" if host_kind == "chatgpt" else "Cline webview not found")
+            state = read_state(doc, self.cfg.get("goal_done_marker"), host_kind=host_kind)
             if not self._workspace_ok(state):
                 raise BeforeWriteDeferred("Bound project workspace not active")
             if not self._ram_allows_action():
@@ -2993,7 +3461,7 @@ class MonitorWorker(threading.Thread):
                     self.emit("status", dict(action="ram_wait", busy=False, limit=f"Free RAM {self.free_ram_mib} MiB — waiting", reset=None))
                     return False
             self._run_supervisor_maintenance(force_cleanup=False)
-            sup_note, goal_done_ext = self._collect_supervisor_guidance(last_assistant_text(doc, state.prompt))
+            sup_note, goal_done_ext = self._collect_supervisor_guidance(last_assistant_text(doc, state.prompt, host_kind=host_kind))
             if goal_done_ext:
                 self.log("Supervisor verified goal already reached; stopping watcher cleanly.")
                 self._stop_watching()
@@ -3022,7 +3490,7 @@ class MonitorWorker(threading.Thread):
                            % (self.cfg["goal"],
                               self.cfg.get("goal_done_marker", "GOAL REACHED"), message))
             if not self.cfg.get("dry_run"):
-                self.pending_tail = last_assistant_text(doc, state.prompt)
+                self.pending_tail = last_assistant_text(doc, state.prompt, host_kind=host_kind)
                 self.goal_acknowledged = False
                 self.pending_since = time.monotonic()
                 self.pending_send = True
@@ -3093,13 +3561,14 @@ class MonitorWorker(threading.Thread):
             return (self._stop_event.is_set() or not self.cmds.empty() or
                     (self.run_deadline is not None and time.monotonic() >= self.run_deadline))
         try:
+            host_kind = self._host_kind()
             doc = self.ui.webview_root(self.ui.snapshot())
             if doc is None or cancelled():
                 raise RuntimeError("Handover target unavailable")
-            st = read_state(doc)
+            st = read_state(doc, host_kind=host_kind)
             if not self._workspace_ok(st):
                 raise RuntimeError("Handover target outside bound project")
-            old_tail = last_assistant_text(doc, st.prompt)
+            old_tail = last_assistant_text(doc, st.prompt, host_kind=host_kind)
             st = refine_state(st, old_tail)
             st = apply_current_errors(doc, st)
             pct_limit = int(self.cfg.get("handover_context_pct", 0) or 0)
@@ -3117,7 +3586,7 @@ class MonitorWorker(threading.Thread):
                 if not handover:
                     if st.retry or st.resume or not st.prompt:
                         raise RuntimeError("Hard overflow: configure a sanitized checkpoint before rollover")
-                    if self.goal_sends + 2 > self.cfg.get("goal_max_sends", 30):
+                    if not self._is_unlimited() and self.goal_sends + 2 > self.cfg.get("goal_max_sends", 30):
                         raise RuntimeError("Insufficient send budget for summary and rollover")
                     self.goal_sends += 1
                     summary_send_bumped = True
@@ -3129,8 +3598,8 @@ class MonitorWorker(threading.Thread):
                         doc = self.ui.webview_root(self.ui.snapshot())
                         if doc is None:
                             continue
-                        st = read_state(doc)
-                        tail = last_assistant_text(doc, st.prompt)
+                        st = read_state(doc, host_kind=host_kind)
+                        tail = last_assistant_text(doc, st.prompt, host_kind=host_kind)
                         st = apply_current_errors(doc, refine_state(st, tail))
                         if st.retry or st.resume or st.limit_phrase or st.approve or st.auth_error:
                             break
@@ -3143,13 +3612,13 @@ class MonitorWorker(threading.Thread):
                 raise RuntimeError("No fresh handover available; old chat retained")
             # Re-read immediately before navigation; require evidence of old turns.
             doc = self.ui.webview_root(self.ui.snapshot())
-            st = read_state(doc) if doc is not None else WebviewState()
-            if doc is None or not assistant_anchors(doc, active_chat_left(st.prompt)):
+            st = read_state(doc, host_kind=host_kind) if doc is not None else WebviewState()
+            if doc is None or not assistant_anchors(doc, active_chat_left(st.prompt), host_kind=host_kind):
                 raise RuntimeError("Cannot establish the old conversation identity")
             st = apply_current_errors(doc, st)
             if st.busy or st.approve or st.limit_phrase or st.auth_error or cancelled() or not self._workspace_ok(st):
                 raise RuntimeError("Conversation no longer safe to leave")
-            new_btn = find_new_session_button(doc, active_chat_left(st.prompt))
+            new_btn = find_new_session_button(doc, active_chat_left(st.prompt), host_kind=host_kind)
             if new_btn is None:
                 raise RuntimeError("Unique New session button not found")
             self.ui.click(new_btn)
@@ -3165,8 +3634,8 @@ class MonitorWorker(threading.Thread):
                 if candidate is None:
                     consecutive = 0
                     continue
-                st = apply_current_errors(candidate, read_state(candidate))
-                if self._workspace_ok(st) and fresh_session_candidate(candidate, st, self.ui._value(st.prompt) if st.prompt else None):
+                st = apply_current_errors(candidate, read_state(candidate, host_kind=host_kind))
+                if self._workspace_ok(st) and fresh_session_candidate(candidate, st, self.ui._value(st.prompt) if st.prompt else None, host_kind=host_kind):
                     consecutive += 1
                     if consecutive >= 2:
                         fresh = st
@@ -3246,56 +3715,212 @@ class App(tk.Tk):
         self.cfg = cfg
         self.title("Cline Auto-Resume")
         self.configure(bg=DARK_BG)
-        self.geometry("590x830")
-        self.minsize(490, 650)
+        self.geometry("620x890")
+        self.minsize(520, 700)
         self.worker = MonitorWorker(queue.Queue(), cfg)
         self.windows = []
         self._autostart_pending = bool(cfg.get("_cli_autostart") or cfg.get("auto_start"))
+        self._cline_expected_active = False
+        self._cline_user_stopped = False
+        self._cline_last_hwnd = None
+        self._cline_last_action = "stopped"
+        self._cline_repair_at = 0.0
+        self._last_night_hb_at = 0.0
+        self._last_dots_scan_at = 0.0
+        self._guardian_proc = None
+        self._user_closing = False
+        self.dots_panel = None
+        self.notebook = None
+        self.tab_cline = None
+        self.tab_dots = None
+        self.night_mode_var = tk.BooleanVar(value=bool(cfg.get("night_mode", False)))
+        self.night_status_var = tk.StringVar(
+            value="Night Mode ON (self-repair active)" if self.night_mode_var.get() else "Night Mode OFF"
+        )
         self._build()
+        self.report_callback_exception = self._on_tk_callback_exception
         self.worker.start()
         self.resources = None
         if cfg.get("monitor_chrome", True):
             self.resources = ResourceMonitor(self.worker.emit, cfg.get("resource_interval_s", 30),
-                                             cfg.get("minimum_free_ram_mib", 1200))
+                                             cfg.get("minimum_free_ram_mib", 1200),
+                                             warning_text=self._ram_warning_text())
             self.resources.start()
+        if self.night_mode_var.get():
+            self._arm_night_mode(log_msg=False)
         self.after(200, self._poll)
 
+    def _on_tk_callback_exception(self, exc_type, exc_val, exc_tb):
+        import traceback
+        try:
+            err = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))[-400:]
+            self._append_log(f"UI error recovered: {exc_type.__name__}: {exc_val}", "warn")
+            self.worker.log(f"Tk callback exception: {err}", "bad")
+        except Exception:
+            pass
+
+    def _append_log(self, line, level="info"):
+        if getattr(self, "log_box", None) is None:
+            return
+        self.log_box.insert("end", line)
+        if self.log_box.size() > 500:
+            self.log_box.delete(0)
+        self.log_box.see("end")
+
+    def select_tab(self, tab_name):
+        if not self.notebook:
+            return
+        t = str(tab_name or "").strip().casefold()
+        if t in ("dots", "chatgpt", "1") and self.tab_dots is not None:
+            self.notebook.select(self.tab_dots)
+        elif self.tab_cline is not None:
+            self.notebook.select(self.tab_cline)
+
+    def _active_tab_name(self):
+        try:
+            if self.notebook and self.tab_dots is not None and str(self.notebook.select()) == str(self.tab_dots):
+                return "dots"
+        except Exception:
+            pass
+        return "cline"
+
+    def _write_night_heartbeat(self, user_stopped=False):
+        try:
+            import dots_and_night as dn
+        except Exception:
+            return
+        st_path = dn.night_state_path(BASE_DIR)
+        if not self.night_mode_var.get() and not os.path.exists(st_path):
+            return
+        prev = dn.read_night_state(st_path)
+        prev.update({
+            "night_mode": bool(self.night_mode_var.get()),
+            "user_stopped": bool(user_stopped),
+            "pid": int(os.getpid()),
+            "config_path": os.path.abspath(CONFIG_PATH),
+            "active_tab": self._active_tab_name(),
+            "active_cline": bool(self._cline_expected_active and not self._cline_user_stopped),
+            "active_cline_hwnd": self._cline_last_hwnd,
+            "active_dots_lanes": self.dots_panel.active_lane_ids() if self.dots_panel else [],
+            "dots_hwnds": self.dots_panel.lane_hwnd_map() if self.dots_panel else {},
+            "heartbeat_at": time.time(),
+        })
+        dn.write_night_state(st_path, prev)
+
+    def _arm_night_mode(self, log_msg=True):
+        self.cfg["night_mode"] = True
+        save_config(self.cfg)
+        self._write_night_heartbeat(user_stopped=False)
+        self.night_status_var.set("Night Mode ON (auto-repair & guardian armed)")
+        self._ensure_night_guardian()
+        if log_msg:
+            self._append_log("[NIGHT-MODE] Self-repair armed (workers + external guardian).")
+
+    def _disarm_night_mode(self, log_msg=True):
+        self.cfg["night_mode"] = False
+        save_config(self.cfg)
+        self._cline_repair_at = 0.0
+        self._write_night_heartbeat(user_stopped=True)
+        self.night_status_var.set("Night Mode OFF")
+        if self._guardian_proc is not None:
+            try:
+                if self._guardian_proc.poll() is None:
+                    self._guardian_proc.terminate()
+            except Exception:
+                pass
+            self._guardian_proc = None
+        if log_msg:
+            self._append_log("[NIGHT-MODE] Self-repair turned OFF.")
+
+    def _toggle_night_mode(self):
+        if self.night_mode_var.get():
+            self._arm_night_mode(log_msg=True)
+        else:
+            self._disarm_night_mode(log_msg=True)
+
+    def _ensure_night_guardian(self):
+        if not self.night_mode_var.get() or self.cfg.get("_disable_guardian_spawn"):
+            return
+        if self._guardian_proc is not None and self._guardian_proc.poll() is None:
+            return
+        try:
+            import dots_and_night as dn
+            self._guardian_proc = dn.spawn_night_guardian(
+                os.path.abspath(__file__), os.path.abspath(CONFIG_PATH), BASE_DIR, target_pid=os.getpid()
+            )
+        except Exception as exc:
+            self._append_log(f"[NIGHT-MODE] Could not start external guardian: {exc}", "warn")
+
+    def _ram_warning_text(self):
+        if self.worker._host_kind() == "chatgpt":
+            return "Sustained low RAM on host (pause_on_low_ram is OFF; ChatGPT / Dots watcher keeps running). Close unused apps if sluggish."
+        return None
+
     def _build(self):
+        import dots_and_night as dn
+        try:
+            style = ttk.Style(self)
+            style.configure("TNotebook", background=DARK_BG, borderwidth=0)
+            style.configure("TNotebook.Tab", padding=(12, 4))
+        except Exception:
+            pass
+
         pad = dict(padx=10, pady=4)
-        top = tk.Frame(self, bg=DARK_BG)
+        night_bar = tk.Frame(self, bg="#25272c")
+        night_bar.pack(fill="x", padx=8, pady=(6, 2))
+        self.night_mode_btn = ttk.Checkbutton(
+            night_bar,
+            text="Night Mode (Self-repair crashed UI & workers)",
+            variable=self.night_mode_var,
+            onvalue=True,
+            offvalue=False,
+            command=self._toggle_night_mode,
+        )
+        self.night_mode_btn.pack(side="left", padx=6, pady=3)
+        tk.Label(night_bar, textvariable=self.night_status_var, bg="#25272c", fg=ACCENT).pack(side="right", padx=6)
+
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=6, pady=2)
+        self.tab_cline = tk.Frame(self.notebook, bg=DARK_BG)
+        self.tab_dots = tk.Frame(self.notebook, bg=DARK_BG)
+        self.notebook.add(self.tab_cline, text="Cline")
+        self.notebook.add(self.tab_dots, text="Dots (1 Dot · 20m)")
+
+        parent = self.tab_cline
+        top = tk.Frame(parent, bg=DARK_BG)
         top.pack(fill="x", **pad)
         tk.Label(top, text="App window:", bg=DARK_BG, fg=DARK_FG).pack(side="left")
         self.window_var = tk.StringVar()
-        self.window_box = ttk.Combobox(top, textvariable=self.window_var, width=38, state="readonly")
+        self.window_box = ttk.Combobox(top, textvariable=self.window_var, width=42, state="readonly")
         self.window_box.pack(side="left", padx=6)
         tk.Button(top, text="Refresh", bg="#2b2d31", fg=DARK_FG,
                   command=self.refresh_windows).pack(side="left")
 
         self.status_var = tk.StringVar(value="IDLE — pick a window and press Start")
-        tk.Label(self, textvariable=self.status_var, bg=DARK_BG, fg=ACCENT,
+        tk.Label(parent, textvariable=self.status_var, bg=DARK_BG, fg=ACCENT,
                  wraplength=390, justify="left").pack(fill="x", **pad)
 
         self.resource_var = tk.StringVar(value="Chrome/RAM: awaiting sample" if self.cfg.get("monitor_chrome", True) else "Chrome/RAM monitoring disabled")
-        self.resource_label = tk.Label(self, textvariable=self.resource_var, bg=DARK_BG, fg=DARK_FG,
+        self.resource_label = tk.Label(parent, textvariable=self.resource_var, bg=DARK_BG, fg=DARK_FG,
                                        wraplength=470, justify="left")
         self.resource_label.pack(fill="x", **pad)
         self.resource_details_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self.resource_details_var, bg=DARK_BG, fg=DARK_FG,
+        tk.Label(parent, textvariable=self.resource_details_var, bg=DARK_BG, fg=DARK_FG,
                  wraplength=510, justify="left").pack(fill="x", **pad)
         self.clock_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self.clock_var, bg=DARK_BG, fg=DARK_FG,
-                 font=("Segoe UI", 22, "bold")).pack(pady=6)
+        tk.Label(parent, textvariable=self.clock_var, bg=DARK_BG, fg=DARK_FG,
+                 font=("Segoe UI", 22, "bold")).pack(pady=4)
 
-        buttons = tk.Frame(self, bg=DARK_BG)
+        buttons = tk.Frame(parent, bg=DARK_BG)
         buttons.pack(**pad)
         tk.Button(buttons, text="Start", width=10, bg="#235543", fg="white",
                   command=self._start_selected).pack(side="left", padx=4)
         tk.Button(buttons, text="Stop", width=10, bg="#5a2323", fg="white",
-                  command=lambda: self.worker.command("stop")).pack(side="left", padx=4)
+                  command=self._stop_cline_clicked).pack(side="left", padx=4)
         tk.Button(buttons, text="Resume now…", width=14, bg="#2b2d31", fg=DARK_FG,
                   command=lambda: self.worker.command("send_now")).pack(side="left", padx=4)
 
-        options = tk.LabelFrame(self, text="Options", bg=DARK_BG, fg=DARK_FG)
+        options = tk.LabelFrame(parent, text="Options", bg=DARK_BG, fg=DARK_FG)
         options.pack(fill="x", **pad)
         self.option_vars = {}
         self.option_buttons = {}
@@ -3317,39 +3942,56 @@ class App(tk.Tk):
             btn.pack(fill="x", anchor="w", padx=4, pady=1)
         self._sync_option_labels()
 
-
-        tk.Label(self, text="Goal (sent with the first message; empty = no goal):",
+        tk.Label(parent, text="Goal (sent with the first message; empty = no goal):",
                  bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
         self.goal_var = tk.StringVar(value=self.cfg.get("goal", ""))
-        tk.Entry(self, textvariable=self.goal_var, bg="#2b2d31", fg=DARK_FG,
+        tk.Entry(parent, textvariable=self.goal_var, bg="#2b2d31", fg=DARK_FG,
                  insertbackground=DARK_FG).pack(fill="x", padx=10)
         self.goal_var.trace_add("write", lambda *_: self._save_options())
-        settings = tk.Frame(self, bg=DARK_BG)
+        settings = tk.Frame(parent, bg=DARK_BG)
         settings.pack(fill="x", padx=10, pady=4)
         tk.Button(settings, text="15-hour preset", bg="#235543", fg="white",
                   command=self._long_run_preset).pack(side="left", fill="x", expand=True, padx=(0,4))
+        tk.Button(settings, text="ChatGPT / Dots (20m)", bg="#1d4d6b", fg="white",
+                  command=self._chatgpt_dots_preset).pack(side="left", fill="x", expand=True, padx=(0,4))
         tk.Button(settings, text="Night / model settings", bg="#2b2d31", fg=DARK_FG,
                   command=self._night_settings).pack(side="left", fill="x", expand=True)
         self.run_settings_var = tk.StringVar()
-        tk.Label(self, textvariable=self.run_settings_var, bg=DARK_BG, fg=DARK_FG,
+        tk.Label(parent, textvariable=self.run_settings_var, bg=DARK_BG, fg=DARK_FG,
                  wraplength=540, justify="left").pack(fill="x", padx=10)
         self._show_run_settings()
 
-        tk.Label(self, text="Message to send:", bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
-        self.message_box = tk.Text(self, height=3, bg="#2b2d31", fg=DARK_FG,
+        tk.Label(parent, text="Message to send:", bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
+        self.message_box = tk.Text(parent, height=3, bg="#2b2d31", fg=DARK_FG,
                                    insertbackground=DARK_FG, wrap="word")
         self.message_box.insert("1.0", self.cfg.get("message", ""))
         self.message_box.pack(fill="x", padx=10)
         self.message_box.bind("<KeyRelease>", lambda _e: self._save_options())
 
+        self.dots_panel = dn.DotsPanel(self.tab_dots, self, sys.modules[__name__])
+        if self.cfg.get("_cli_tab") or self.cfg.get("host_mode") == "chatgpt":
+            self.select_tab(self.cfg.get("_cli_tab") or "dots")
+
         tk.Label(self, text="Log:", bg=DARK_BG, fg=DARK_FG).pack(anchor="w", **pad)
-        self.log_box = tk.Listbox(self, bg="#151619", fg=DARK_FG, height=8)
-        self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.log_box = tk.Listbox(self, bg="#151619", fg=DARK_FG, height=7)
+        self.log_box.pack(fill="x", padx=10, pady=(0, 8))
+
+    def _stop_cline_clicked(self):
+        self._cline_user_stopped = True
+        self._cline_expected_active = False
+        self._cline_repair_at = 0.0
+        self.worker.command("stop")
+        if self.night_mode_var.get():
+            self._write_night_heartbeat(user_stopped=False)
 
     def _show_run_settings(self):
-        self.run_settings_var.set("Runtime: %d min | Idle: %ds | Scan: %ds | Sends: %d | RAM warning: %d MiB" % (
-            self.cfg["max_run_minutes"], self.cfg["idle_quiet_s"], self.cfg["scan_interval_s"],
-            self.cfg["goal_max_sends"], self.cfg["minimum_free_ram_mib"]))
+        unlimited = is_unlimited_mode(self.cfg, "chatgpt" if self.cfg.get("host_mode") == "chatgpt" else "cline")
+        sends_txt = "unlimited" if unlimited else str(self.cfg["goal_max_sends"])
+        run_txt = "auto-extend" if unlimited else f"{self.cfg['max_run_minutes']} min"
+        mode_txt = str(self.cfg.get("host_mode") or "auto")
+        self.run_settings_var.set("Mode: %s | Runtime: %s | Idle: %ds | Scan: %ds | Sends: %s | RAM warning: %d MiB" % (
+            mode_txt, run_txt, self.cfg["idle_quiet_s"], self.cfg["scan_interval_s"],
+            sends_txt, self.cfg["minimum_free_ram_mib"]))
 
     def _apply_run_options(self, payload):
         # Apply the preset to existing saved configs and visible controls, not only defaults.
@@ -3367,7 +4009,8 @@ class App(tk.Tk):
             self.resources = None
             if self.cfg["monitor_chrome"]:
                 self.resources = ResourceMonitor(self.worker.emit, self.cfg["resource_interval_s"],
-                                                 self.cfg["minimum_free_ram_mib"])
+                                                 self.cfg["minimum_free_ram_mib"],
+                                                 warning_text=self._ram_warning_text())
                 self.resources.start()
 
     def _long_run_preset(self):
@@ -3379,6 +4022,31 @@ class App(tk.Tk):
         free = messagebox.askyesno("FreeInference", "Is the selected session using FreeInference? Enable its midnight UTC quota recovery?", parent=self)
         self._apply_run_options(long_run_options(free))
         self.status_var.set("15-hour preset saved. Test in dry run before enabling live actions.")
+
+    def _chatgpt_dots_preset(self):
+        if self.worker.state != self.worker.IDLE:
+            messagebox.showwarning("Stop first", "Stop watching before applying a preset.", parent=self)
+            return
+        is_default_cfg = os.path.normcase(CONFIG_PATH) == os.path.normcase(os.path.join(BASE_DIR, "cline_auto_continue_config.json"))
+        proj = str(self.cfg.get("project_name") or "").strip().casefold()
+        if is_default_cfg and proj:
+            messagebox.showwarning(
+                "Separate launcher required",
+                f"This config is bound to Cline project {self.cfg.get('project_name')!r}. Launch run-chatgpt-dots.bat (--config chatgpt_dots_config.json) so ChatGPT/Dots stays isolated from Cline.",
+                parent=self,
+            )
+            return
+        if not messagebox.askyesno(
+            "ChatGPT / Dots (Unlimited)",
+            "Switch this watcher to ChatGPT Desktop / Codex / OpenAI Dots unlimited mode? "
+            "No FreeInference quota caps, slot gates, or Cline headless fallback will apply "
+            "(Idle 1200s / 20 min, Scan 30s, Auto-approve ON, RAM warning 500 MiB). "
+            "Dry run starts ON; keep separate from your Jobscraper-next watcher via --config chatgpt_dots_config.json or use the Dots tab for 3 parallel lanes.",
+            parent=self,
+        ):
+            return
+        self._apply_run_options(chatgpt_dots_options(dry_run=True))
+        self.status_var.set("ChatGPT / Dots unlimited preset saved (dry run ON). Select ChatGPT / Dots window and test.")
 
     def _night_settings(self):
         if self.worker.state != self.worker.IDLE:
@@ -3433,8 +4101,12 @@ class App(tk.Tk):
     def _start_selected(self):
         index = self.window_box.current()
         has_win = 0 <= index < len(self.windows)
+        mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
+        if has_win and host_mode_mismatch(mode, host_kind_from_label(self.windows[index][1])):
+            self.status_var.set(f"Refusing mismatched window for mode {mode}.")
+            return
         if not has_win and not self.worker._headless_ready():
-            self.status_var.set("Select a real Cline host and refresh if needed.")
+            self.status_var.set("Select a real Cline, ChatGPT, Codex, or Dots host and refresh if needed." if mode != "chatgpt" else "Open a ChatGPT / Dots window and click Refresh.")
             return
         if self.worker.state != self.worker.IDLE:
             return
@@ -3442,8 +4114,15 @@ class App(tk.Tk):
             self.status_var.set("Handover requires an existing sanitized checkpoint or fresh handover mode.")
             return
         self._save_options()
-        self.worker.command("select_window", self.windows[index][0] if has_win else None)
+        sel_hwnd = self.windows[index][0] if has_win else None
+        self._cline_expected_active = True
+        self._cline_user_stopped = False
+        self._cline_last_hwnd = sel_hwnd
+        self._cline_repair_at = 0.0
+        self.worker.command("select_window", sel_hwnd)
         self.worker.command("start")
+        if self.night_mode_var.get():
+            self._write_night_heartbeat(user_stopped=False)
 
     def _save_options(self):
         self._sync_option_labels()
@@ -3451,12 +4130,18 @@ class App(tk.Tk):
         payload["goal"] = self.goal_var.get().strip()
         payload["message"] = self.message_box.get("1.0", "end").strip() or \
             DEFAULT_CONFIG["message"]
+        payload["night_mode"] = bool(self.night_mode_var.get())
         self.cfg.update(payload)
         self.worker.command("config", payload)
         save_config(self.cfg)
 
     def refresh_windows(self):
         self.worker.command("refresh_windows")
+        if self.dots_panel is not None:
+            try:
+                self.dots_panel.refresh_windows()
+            except Exception:
+                pass
 
     def _poll(self):
         try:
@@ -3464,10 +4149,7 @@ class App(tk.Tk):
                 kind, data = self.worker.out.get_nowait()
                 if kind == "log":
                     line, level = data
-                    self.log_box.insert("end", line)
-                    if self.log_box.size() > 500:
-                        self.log_box.delete(0)
-                    self.log_box.see("end")
+                    self._append_log(line, level)
                 elif kind == "windows":
                     old_index = self.window_box.current()
                     selected = self.windows[old_index][0] if 0 <= old_index < len(self.windows) else None
@@ -3475,17 +4157,22 @@ class App(tk.Tk):
                     names = ["%s [hwnd %s]" % (t[:55], h) for h, t in data]
                     self.window_box["values"] = names
                     proj = str(self.cfg.get("project_name") or "").strip().casefold()
+                    mode = str(self.cfg.get("host_mode") or "auto").strip().casefold()
                     cli_hwnd = self.cfg.get("_cli_hwnd")
                     match = next((i for i, (h, _) in enumerate(data) if h == cli_hwnd), None) if cli_hwnd else None
                     if match is None:
                         match = next((i for i, (h, _) in enumerate(data) if h == selected), None)
-                    if match is None and proj:
+                    if match is None and mode == "chatgpt":
+                        match = next((i for i, (h, t) in enumerate(data) if host_kind_from_label(t) == "chatgpt" and not claimed(h)), None)
+                    if match is None and proj and mode != "chatgpt":
                         match = next((i for i, (h, t) in enumerate(data) if proj in t.casefold() and not claimed(h)), None)
-                    if match is None:
+                    if match is None and mode == "cline":
+                        match = next((i for i, (h, t) in enumerate(data) if host_kind_from_label(t) == "cline" and not claimed(h)), None)
+                    if match is None and mode == "auto":
                         match = next((i for i, (h, _) in enumerate(data) if not claimed(h)), None)
                     if match is not None:
                         self.window_box.current(match)
-                    elif len(names) == 1:
+                    elif len(names) == 1 and not host_mode_mismatch(mode, host_kind_from_label(data[0][1])) and not (proj and host_kind_from_label(data[0][1]) == "chatgpt"):
                         self.window_box.current(0)
                     else:
                         self.window_box.set("")
@@ -3508,6 +4195,9 @@ class App(tk.Tk):
                     if isinstance(data, tuple) and len(data) == 2:
                         self.worker.update_ram(data[0], data[1])
                 elif kind == "status":
+                    self._cline_last_action = data.get("action") or "observe"
+                    if self._cline_last_action == "goal_done":
+                        self._cline_expected_active = False
                     self._show_status(data)
                 elif kind == "resources":
                     text, low = data
@@ -3519,6 +4209,41 @@ class App(tk.Tk):
                     self.worker.log(data, "warn")
         except queue.Empty:
             pass
+
+        now_m = time.monotonic()
+        if self.dots_panel is not None:
+            if now_m - self._last_dots_scan_at >= 15.0:
+                self._last_dots_scan_at = now_m
+                try:
+                    self.dots_panel.refresh_windows()
+                except Exception:
+                    pass
+            try:
+                self.dots_panel.poll(night_mode=bool(self.night_mode_var.get()))
+            except Exception:
+                pass
+
+        if self.night_mode_var.get():
+            if not self._user_closing and (now_m - self._last_night_hb_at >= 3.0):
+                self._last_night_hb_at = now_m
+                self._write_night_heartbeat(user_stopped=False)
+                self._ensure_night_guardian()
+            if (
+                self._cline_expected_active
+                and not self._cline_user_stopped
+                and self.worker.state == self.worker.IDLE
+                and self._cline_last_action not in ("goal_done", "send_uncertain")
+            ):
+                if self._cline_repair_at <= 0.0:
+                    self._cline_repair_at = now_m + 8.0
+                    self._append_log("[NIGHT-REPAIR] Cline worker stopped unexpectedly; restarting in 8s.", "warn")
+                elif now_m >= self._cline_repair_at:
+                    self._cline_repair_at = 0.0
+                    if self._cline_last_hwnd:
+                        self.worker.command("select_window", self._cline_last_hwnd)
+                    self.worker.command("start")
+                    self._append_log("[NIGHT-REPAIR] Restarted Cline worker cleanly.")
+
         self.after(200, self._poll)
 
     def _show_status(self, info):
@@ -3552,6 +4277,24 @@ class App(tk.Tk):
             self.clock_var.set("")
 
     def on_close(self):
+        self._user_closing = True
+        self._cline_expected_active = False
+        try:
+            self._write_night_heartbeat(user_stopped=True)
+        except Exception:
+            pass
+        if self._guardian_proc is not None:
+            try:
+                if self._guardian_proc.poll() is None:
+                    self._guardian_proc.terminate()
+            except Exception:
+                pass
+            self._guardian_proc = None
+        if self.dots_panel is not None:
+            try:
+                self.dots_panel.shutdown()
+            except Exception:
+                pass
         if self.resources is not None:
             self.resources.shutdown()
         self.worker.shutdown()
@@ -3591,11 +4334,46 @@ def save_config(cfg, path=None):
 
 
 def _parse_cli_args(argv):
-    args = {"autostart": False, "project": None, "config": None, "hwnd": None}
+    args = {
+        "autostart": False,
+        "project": None,
+        "config": None,
+        "hwnd": None,
+        "mode": None,
+        "unlimited": False,
+        "tab": None,
+        "night_guardian": False,
+        "night_resume": False,
+        "target_pid": 0,
+    }
     it = iter(argv)
     for token in it:
         if token == "--autostart":
             args["autostart"] = True
+        elif token == "--unlimited":
+            args["unlimited"] = True
+        elif token == "--night-guardian":
+            args["night_guardian"] = True
+        elif token == "--night-resume":
+            args["night_resume"] = True
+        elif token == "--tab":
+            args["tab"] = next(it, None)
+        elif token.startswith("--tab="):
+            args["tab"] = token.split("=", 1)[1]
+        elif token == "--target-pid":
+            try:
+                args["target_pid"] = int(next(it, "0") or 0)
+            except ValueError:
+                pass
+        elif token.startswith("--target-pid="):
+            try:
+                args["target_pid"] = int(token.split("=", 1)[1] or 0)
+            except ValueError:
+                pass
+        elif token == "--mode":
+            args["mode"] = next(it, None)
+        elif token.startswith("--mode="):
+            args["mode"] = token.split("=", 1)[1]
         elif token == "--project":
             args["project"] = next(it, None)
         elif token.startswith("--project="):
@@ -3635,16 +4413,75 @@ def _install_crash_logger():
 
 
 def main():
-    _install_crash_logger()
+    global CONFIG_PATH, LOG_PATH
     cli = _parse_cli_args(sys.argv[1:])
-    cfg = load_config(cli["config"])
+    if cli["config"]:
+        cfg_abs = os.path.abspath(cli["config"])
+        CONFIG_PATH = cfg_abs
+        if os.path.normcase(cfg_abs) != os.path.normcase(os.path.join(BASE_DIR, "cline_auto_continue_config.json")):
+            stem, _ = os.path.splitext(cfg_abs)
+            LOG_PATH = stem + ".log"
+    _install_crash_logger()
+    cfg = load_config(CONFIG_PATH)
+    if cli["night_guardian"]:
+        import dots_and_night as dn
+        mutex = dn.acquire_night_guardian_mutex()
+        if not mutex:
+            return
+        try:
+            st_file = dn.night_state_path(BASE_DIR)
+            if cli["target_pid"] > 0:
+                st = dn.read_night_state(st_file)
+                if not st.get("pid"):
+                    st["pid"] = cli["target_pid"]
+                    dn.write_night_state(st_file, st)
+            dn.run_night_guardian(
+                os.path.abspath(__file__),
+                CONFIG_PATH,
+                st_file,
+                pid_alive_fn=_pid_alive,
+                grace_s=float(cfg.get("night_repair_grace_s", 35) or 35),
+                cooldown_s=float(cfg.get("night_repair_cooldown_s", 15) or 15),
+            )
+        finally:
+            try:
+                if os.name == "nt":
+                    kernel32.CloseHandle(mutex)
+            except Exception:
+                pass
+        return
+    if cli["mode"] in ("auto", "cline", "chatgpt"):
+        cfg["host_mode"] = cli["mode"]
+        if cli["mode"] == "chatgpt":
+            cfg["chatgpt_unlimited"] = True
+            cfg["freeinference_daily_reset"] = False
+            cfg["headless_attach"] = False
+    if cli["unlimited"]:
+        cfg["unlimited_mode"] = True
+        cfg["freeinference_daily_reset"] = False
     if cli["project"]:
         cfg["project_name"] = cli["project"].strip()
     if cli["autostart"]:
         cfg["_cli_autostart"] = True
     if cli["hwnd"]:
         cfg["_cli_hwnd"] = cli["hwnd"]
+    if cli["tab"]:
+        cfg["_cli_tab"] = cli["tab"]
+    night_restore = None
+    if cli["night_resume"]:
+        import dots_and_night as dn
+        night_restore = dn.read_night_state(dn.night_state_path(BASE_DIR))
+        cfg["night_mode"] = True
+        cfg["_cli_tab"] = night_restore.get("active_tab") or cfg.get("_cli_tab")
+        cfg["_cli_autostart"] = bool(night_restore.get("active_cline"))
+        if night_restore.get("active_cline_hwnd"):
+            cfg["_cli_hwnd"] = night_restore.get("active_cline_hwnd")
     app = App(cfg)
+    if night_restore and app.dots_panel is not None:
+        app.after(450, lambda: app.dots_panel.restore_active_lanes(
+            night_restore.get("active_dots_lanes", []),
+            night_restore.get("dots_hwnds", {}),
+        ))
     app.protocol("WM_DELETE_WINDOW", app.on_close)
     app.after(100, app.refresh_windows)
     app.mainloop()

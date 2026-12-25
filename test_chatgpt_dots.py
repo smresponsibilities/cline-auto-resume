@@ -1,0 +1,402 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for ChatGPT Desktop, Codex, and OpenAI Dots unlimited auto-resume support."""
+
+import datetime as dt
+import os
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cline_auto_continue as mod
+
+
+def make_node(name="", kind="GroupControl", parent=None, rect=(0, 0, 1000, 800), role=""):
+    n = mod.Node(name, kind, rect, role=role)
+    if parent is not None:
+        n.parent = parent
+        parent.children.append(n)
+    return n
+
+
+class TestChatGPTAndDots(unittest.TestCase):
+    def test_host_window_label_and_classification(self):
+        big = (0, 0, 1280, 800)
+        tiny = (0, 0, 50, 40)
+        self.assertEqual(
+            mod.host_window_label("chatgpt.exe", "Chrome_WidgetWin_1", "ChatGPT", big),
+            "ChatGPT / Dots — ChatGPT",
+        )
+        self.assertEqual(
+            mod.host_window_label("codex.exe", "Chrome_WidgetWin_1", "Codex", big),
+            "ChatGPT / Codex — Codex",
+        )
+        self.assertIsNone(mod.host_window_label("chatgpt.exe", "Chrome_WidgetWin_1", "ChatGPT", tiny))
+        self.assertIsNone(mod.host_window_label("chatgpt.exe", "tooltips_class32", "tip", big))
+
+        # Browser tabs: match ChatGPT and OpenAI Dots, reject unrelated or job-application tabs.
+        self.assertEqual(
+            mod.host_window_label("chrome.exe", "Chrome_WidgetWin_1", "ChatGPT - Google Chrome", big),
+            "ChatGPT / Dots (Web) — ChatGPT",
+        )
+        self.assertEqual(
+            mod.host_window_label("msedge.exe", "Chrome_WidgetWin_1", "Dots — Daily Inbox - Personal - Microsoft Edge", big),
+            "ChatGPT / Dots (Web) — Dots — Daily Inbox",
+        )
+        self.assertEqual(
+            mod.host_window_label("chrome.exe", "Chrome_WidgetWin_1", "Research notes - ChatGPT - Google Chrome", big),
+            "ChatGPT / Dots (Web) — Research notes - ChatGPT",
+        )
+        self.assertIsNone(
+            mod.host_window_label("chrome.exe", "Chrome_WidgetWin_1", "Job Application for Geospatial Developer at Ardent - Google Chrome", big)
+        )
+        self.assertIsNone(
+            mod.host_window_label("chrome.exe", "Chrome_WidgetWin_1", "Connecting the dots puzzle - Google Chrome", big)
+        )
+        self.assertIsNone(
+            mod.host_window_label("chrome.exe", "Chrome_WidgetWin_1", "Job Application - Senior ChatGPT Engineer - Google Chrome", big)
+        )
+        self.assertIsNone(mod.host_window_label("chrome.exe", "Chrome_WidgetWin_1", "ChatGPT - Google Chrome", big, include_browser_chatgpt=False))
+
+        # Dots view transcript fallback (Job2 speaker header left of composer, profile badge ignored)
+        dots_doc = make_node("Job2", "DocumentControl", rect=(0, 0, 1920, 1079))
+        dots_prompt = make_node("Message", "EditControl", dots_doc, rect=(714, 1009, 1487, 1054), role="textbox")
+        make_node("You", "TextControl", dots_doc, rect=(1581, 490, 1611, 514))
+        make_node("Dont wait for ci and do 6.2 astra ultra", "TextControl", dots_doc, rect=(825, 500, 1113, 524))
+        make_node("Job2", "TextControl", dots_doc, rect=(663, 747, 700, 771))
+        make_node("Penguin, Crab, and Bat passed 21 GIF checks.", "TextControl", dots_doc, rect=(683, 832, 1448, 906))
+        make_node("What should NTsy do?", "TextControl", dots_doc, rect=(683, 925, 1411, 974))
+        prof_btn = make_node("Open Job2's profile", "ButtonControl", dots_doc, rect=(1083, 110, 1163, 213))
+        make_node("Job2", "TextControl", prof_btn, rect=(1096, 181, 1140, 209))
+        tail = mod.last_assistant_text(dots_doc, dots_prompt, host_kind="chatgpt")
+        self.assertIn("Penguin, Crab, and Bat passed 21 GIF checks.", tail)
+        self.assertIn("What should NTsy do?", tail)
+        self.assertNotIn("Dont wait for ci", tail)
+        # If user sent the newest message and Dot hasn't replied yet, return empty.
+        make_node("You", "TextControl", dots_doc, rect=(1581, 980, 1611, 999))
+        self.assertEqual(mod.last_assistant_text(dots_doc, dots_prompt, host_kind="chatgpt"), "")
+
+        # Off-bottom scrolled messages (y > prompt.rect[1]) still captured; placeholder ignored as draft.
+        make_node("Job2", "TextControl", dots_doc, rect=(663, 1400, 700, 1424))
+        make_node("Latest scrolled reply below viewport.", "TextControl", dots_doc, rect=(683, 1430, 1200, 1460))
+        make_node("Send a message", "TextControl", dots_doc, rect=(714, 1020, 839, 1043))
+        scrolled_tail = mod.last_assistant_text(dots_doc, dots_prompt, host_kind="chatgpt")
+        self.assertEqual(scrolled_tail, "Latest scrolled reply below viewport.")
+        self.assertTrue(mod.is_composer_empty("Send a message", host_kind="chatgpt"))
+        self.assertTrue(mod.is_composer_empty("Send a message\n", host_kind="chatgpt"))
+        self.assertFalse(mod.is_composer_empty("Send a message", host_kind="cline"))
+        self.assertFalse(mod.is_composer_empty("my draft", host_kind="chatgpt"))
+
+        # Classification helpers
+        self.assertEqual(mod.host_kind_for_exe("chatgpt.exe", "ChatGPT"), "chatgpt")
+        self.assertEqual(mod.host_kind_for_exe("codex.exe", "Codex"), "chatgpt")
+        self.assertEqual(mod.host_kind_for_exe("chrome.exe", "ChatGPT - Google Chrome"), "chatgpt")
+        self.assertEqual(mod.host_kind_for_exe("chrome.exe", "Random tab - Google Chrome"), "cline")
+        self.assertEqual(mod.host_kind_for_exe("cline-app.exe", "Cline v0.0.52"), "cline")
+        self.assertEqual(mod.host_kind_from_label("ChatGPT / Dots (Web) — ChatGPT"), "chatgpt")
+        self.assertEqual(mod.host_kind_from_label("Cline Desktop — Cline v0.0.52"), "cline")
+
+    def test_chatgpt_prompt_stop_continue_retry_and_approval_detection(self):
+        doc = make_node("ChatGPT", "DocumentControl", rect=(0, 0, 1200, 800))
+        box = make_node("Ask anything", "EditControl", doc, rect=(250, 700, 1050, 760))
+        make_node("Stop generating", "ButtonControl", doc, rect=(1060, 710, 1120, 750))
+        st = mod.read_state(doc, host_kind="chatgpt")
+        self.assertIs(st.prompt, box)
+        self.assertTrue(st.busy)
+
+        doc2 = make_node("ChatGPT", "DocumentControl", rect=(0, 0, 1200, 800))
+        make_node("Ask your dot anything", "EditControl", doc2, rect=(250, 700, 1050, 760))
+        cont = make_node("Continue generating", "ButtonControl", doc2, rect=(500, 620, 660, 655))
+        st2 = mod.read_state(doc2, host_kind="chatgpt")
+        self.assertFalse(st2.busy)
+        self.assertIs(st2.resume, cont)
+        self.assertEqual(mod.decide_action(st2, {"auto_resume": True})[0], "resume")
+
+        doc3 = make_node("ChatGPT", "DocumentControl", rect=(0, 0, 1200, 800))
+        make_node("Message ChatGPT", "EditControl", doc3, rect=(250, 700, 1050, 760))
+        regen = make_node("Regenerate response", "ButtonControl", doc3, rect=(500, 620, 660, 655))
+        st3 = mod.read_state(doc3, host_kind="chatgpt")
+        self.assertIs(st3.retry, regen)
+        self.assertEqual(mod.decide_action(st3, {"auto_retry": True})[0], "retry")
+
+        doc4 = make_node("ChatGPT", "DocumentControl", rect=(0, 0, 1200, 800))
+        make_node("Ask anything", "EditControl", doc4, rect=(250, 700, 1050, 760))
+        allow = make_node("Allow once", "ButtonControl", doc4, rect=(500, 620, 600, 655))
+        make_node("Deny", "ButtonControl", doc4, rect=(610, 620, 690, 655))
+        st4 = mod.read_state(doc4, host_kind="chatgpt")
+        self.assertIs(st4.approve, allow)
+
+        doc5 = make_node("ChatGPT", "DocumentControl", rect=(0, 0, 1200, 800))
+        make_node("Ask anything", "EditControl", doc5, rect=(250, 700, 1050, 760))
+        new_btn = make_node("New chat", "ButtonControl", doc5, rect=(260, 20, 360, 56))
+        self.assertIs(mod.find_new_session_button(doc5, host_kind="chatgpt"), new_btn)
+
+        # OpenAI Dots typing indicator above composer marks busy even without a Stop button.
+        doc6 = make_node("Job2", "DocumentControl", rect=(0, 0, 1920, 1079))
+        make_node("Message", "EditControl", doc6, rect=(714, 1009, 1487, 1054))
+        make_node("Job2 is typing…", "TextControl", doc6, rect=(683, 939, 820, 965))
+        make_node("Send", "ButtonControl", doc6, rect=(1538, 1014, 1573, 1049))
+        st6 = mod.read_state(doc6, host_kind="chatgpt")
+        self.assertTrue(st6.busy)
+        self.assertEqual(mod.decide_action(st6, {"auto_continue": True})[0], "observe")
+
+    def test_unlimited_goal_decision_and_webview_fallback(self):
+        self.assertEqual(mod.goal_decision("Ship all", False, 5000, 30, unlimited=True), "continue")
+        self.assertEqual(mod.goal_decision("Ship all", True, 5000, 30, unlimited=True), "stop_done")
+        self.assertEqual(mod.goal_decision("Ship all", False, 30, 30, unlimited=False), "stop_cap")
+
+        # Native/wrapper window with composer directly under root (no DocumentControl match)
+        win = make_node("ChatGPT", "WindowControl", rect=(0, 0, 1200, 800))
+        make_node("Ask anything", "EditControl", win, rect=(250, 700, 1050, 760))
+        worker = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        worker.cfg = {"host_mode": "chatgpt", "chatgpt_unlimited": True}
+        worker.hwnd = 99
+        ui = mod.ClineUI(worker)
+        self.assertIs(ui.webview_root(win, host_kind="chatgpt"), win)
+
+    def test_chatgpt_mode_skips_cline_headless_slots_and_supervisor(self):
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.hwnd = 999
+        w.cfg = {
+            "host_mode": "chatgpt",
+            "chatgpt_unlimited": True,
+            "workspace_dir": r"D:\Jobscraper-next",
+            "project_name": "Jobscraper-next",
+            "headless_attach": True,
+            "intelligent_supervision": True,
+            "freeinference_daily_reset": True,
+            "max_unknown_limit_minutes": 1,
+            "auto_retry": True,
+            "auto_continue": True,
+            "dry_run": False,
+        }
+        w.log = lambda msg, level="info": w._logs.append((level, msg))
+        w._logs = []
+        w.emit = lambda ev, data=None: None
+        w._stop_event = threading.Event()
+        w.limit_seen_at = dt.datetime.now() - dt.timedelta(minutes=2)
+        w.reset_at = None
+        w.limit_phrase = "daily cost quota exceeded"
+        w.limit_reset = None
+        w.retry_count = 0
+        w.retry_wait_until = 0.0
+        sent = []
+        stopped = []
+        w._send_resume_message = lambda: sent.append(True)
+        w._stop_watching = lambda: stopped.append(True)
+
+        self.assertFalse(w._headless_ready())
+        self.assertTrue(w._workspace_ok(mod.WebviewState(workspace="Other")))
+        self.assertEqual(w._collect_supervisor_guidance("harvest_123_abc"), ("", False))
+        # No FreeInference midnight-UTC reset, no stop watching on ambiguous limit notice
+        st = mod.WebviewState(prompt=make_node("Ask anything", "EditControl"), limit_phrase="daily cost quota exceeded")
+        w._handle_limit(st)
+        self.assertEqual(stopped, [])
+        self.assertEqual(sent, [True])
+        self.assertIsNone(w.reset_at)
+
+    def test_cli_args_mode_and_unlimited(self):
+        parsed = mod._parse_cli_args(["--config", "chatgpt_dots_config.json", "--mode", "chatgpt", "--unlimited"])
+        self.assertEqual(parsed["config"], "chatgpt_dots_config.json")
+        self.assertEqual(parsed["mode"], "chatgpt")
+        self.assertTrue(parsed["unlimited"])
+        self.assertTrue(mod.chatgpt_dots_options()["chatgpt_unlimited"])
+        self.assertTrue(mod.chatgpt_dots_options()["unlimited_mode"])
+        self.assertTrue(mod.chatgpt_dots_options()["auto_approve"])
+        self.assertEqual(mod.chatgpt_dots_options()["idle_quiet_s"], 1200)
+        self.assertEqual(mod.chatgpt_dots_options()["scan_interval_s"], 30)
+        self.assertEqual(mod.chatgpt_dots_options()["chatgpt_dots_max_lanes"], 1)
+        self.assertFalse(mod.chatgpt_dots_options()["freeinference_daily_reset"])
+        self.assertFalse(mod.chatgpt_dots_options()["headless_attach"])
+
+    def test_uia_transient_child_tolerance_and_restore_label(self):
+        class _Rect:
+            left, top, right, bottom = 0, 0, 800, 600
+        class _GoodCtrl:
+            def __init__(self, name, ctype):
+                self.Name, self.ControlTypeName, self.AriaRole = name, ctype, ""
+                self.BoundingRectangle = _Rect()
+        class _FlakyChild:
+            @property
+            def BoundingRectangle(self):
+                raise OSError("transient vanish")
+        fake_nodes = [
+            (_GoodCtrl("Job2", "DocumentControl"), 0),
+            (_FlakyChild(), 1),
+            (_GoodCtrl("Message", "EditControl"), 1),
+        ]
+        fake_auto = mock.MagicMock()
+        fake_auto.WalkControl.return_value = fake_nodes
+        with mock.patch.dict(sys.modules, {"uiautomation": fake_auto}):
+            tree = mod.read_uia_tree(object())
+        self.assertTrue(any(n.type == "DocumentControl" for n in tree.walk()))
+        self.assertTrue(any(n.name == "Message" for n in tree.walk()))
+        fake_auto.WalkControl.return_value = [(_FlakyChild(), 0)]
+        with mock.patch.dict(sys.modules, {"uiautomation": fake_auto}):
+            with self.assertRaises(RuntimeError):
+                mod.read_uia_tree(object())
+
+    def test_idle_countdown_status_and_log(self):
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = {"idle_quiet_s": 90}
+        w.idle_since = None
+        w.focus_retry_at = 0.0
+        w._logs = []
+        w.log = lambda msg, level="info": w._logs.append((level, msg))
+        statuses = []
+        w.emit = lambda ev, data=None: statuses.append((ev, data)) if ev == "status" else None
+        sent = []
+        w._send_message = lambda: sent.append(True)
+        st = mod.WebviewState(prompt=make_node("Message", "EditControl"))
+        w._handle_send(st)
+        self.assertEqual(sent, [])
+        self.assertTrue(any("waiting 90 s" in m for _, m in w._logs))
+        self.assertEqual(statuses[-1][1]["action"], "send")
+        self.assertRegex(statuses[-1][1]["limit"], r"^in \d+s$")
+        w.idle_since -= 95
+        w._handle_send(st)
+        self.assertEqual(sent, [True])
+
+    def test_daily_dots_20h_limit_pauses_instead_of_spamming(self):
+        notice = "I’ve reached the daily dots limit on your Plus plan. Ask me again in about 20 hours, or upgrade."
+        base = dt.datetime(2026, 12, 24, 3, 10, 0)
+        parsed = mod.parse_reset_time(notice, now=base)
+        self.assertEqual(parsed, base + dt.timedelta(hours=20))
+        st = mod.WebviewState(prompt=make_node("Message", "EditControl"))
+        mod.refine_state(st, notice)
+        self.assertIsNotNone(st.limit_phrase)
+        self.assertIsNotNone(st.limit_reset)
+        self.assertEqual(mod.decide_action(st, {"auto_continue": True})[0], "wait_limit")
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = {"host_mode": "chatgpt", "unlimited_mode": True, "auto_retry": True, "send_delay_after_reset_s": 30}
+        w._logs = []
+        w.log = lambda msg, level="info": w._logs.append((level, msg))
+        w.limit_seen_at = None
+        w.reset_at = None
+        sent = []
+        w._send_resume_message = lambda: sent.append(True)
+        w._handle_limit(st)
+        self.assertEqual(sent, [])
+        self.assertIsNotNone(w.reset_at)
+        self.assertTrue(any("pausing until" in m for _, m in w._logs))
+
+    def test_chatgpt_slow_paste_readback_and_post_write_error_boundary(self):
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.hwnd = 2294004
+        w.state = mod.MonitorWorker.MONITORING
+        w.claim = object()
+        w.cmds = __import__("queue").Queue()
+        w.run_deadline = None
+        w._stop_event = threading.Event()
+        w._host_kind = lambda: "chatgpt"
+        w._focus_window = lambda hwnd: None
+        w.cfg = {"host_mode": "chatgpt", "dry_run": False}
+        w.guard = mock.Mock()
+        w.guard.user_busy.return_value = False
+        ui = mod.ClineUI(w)
+
+        class FakeCtrl:
+            def __init__(self):
+                self._rid = [42, 7]
+            def GetRuntimeId(self):
+                return self._rid
+            def SetFocus(self):
+                return None
+
+        ctrl = FakeCtrl()
+        prompt = mod.Node("Message", "EditControl", (100, 100, 500, 200), control=ctrl)
+        payload = "Work toward this goal: ship Big-Goal\n\nhttps://github.com/smresponsibilities/Agent"
+        # First pre-write check sees empty, then 10 slow ProseMirror ticks before reflecting payload.
+        reads = iter(["Send a message", "Send a message", "Send a message"] + [""] * 10 + [payload] * 4)
+        keys = []
+
+        class _FakeUser32:
+            def GetForegroundWindow(self):
+                return 2294004
+
+        with mock.patch.object(mod, "_FocusCoordinator", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)), \
+             mock.patch.object(mod, "user32", _FakeUser32()), \
+             mock.patch.object(ui, "_focused_editor", return_value=ctrl), \
+             mock.patch.object(ui, "_value", side_effect=lambda n: next(reads, payload)), \
+             mock.patch.object(mod, "set_clipboard_text", return_value=True), \
+             mock.patch("uiautomation.SendKeys", side_effect=lambda k, **kw: keys.append(k)), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            ui.send(prompt, payload)
+        self.assertEqual(keys, ["{Ctrl}v", "{Enter}"])
+
+        # Post-write readback mismatch must raise RuntimeError (uncertain), NOT BeforeWriteDeferred.
+        bad_reads = iter(["Send a message", "Send a message", "Send a message"] + ["wrong text"] * 30)
+        keys2 = []
+        with mock.patch.object(mod, "_FocusCoordinator", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)), \
+             mock.patch.object(mod, "user32", _FakeUser32()), \
+             mock.patch.object(ui, "_focused_editor", return_value=ctrl), \
+             mock.patch.object(ui, "_value", side_effect=lambda n: next(bad_reads, "wrong text")), \
+             mock.patch.object(mod, "set_clipboard_text", return_value=True), \
+             mock.patch("uiautomation.SendKeys", side_effect=lambda k, **kw: keys2.append(k)), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                ui.send(prompt, payload)
+            self.assertNotIsInstance(ctx.exception, mod.BeforeWriteDeferred)
+        self.assertEqual(keys2, ["{Ctrl}v"])
+
+    def test_host_mode_isolation_prevents_chatgpt_and_cline_cross_bleed(self):
+        cline_win = (8127306, "Cline Desktop — Cline v0.0.52", (0, 0, 1000, 800))
+        chatgpt_win = (2294004, "ChatGPT / Dots — ChatGPT", (0, 0, 1000, 800))
+        wins = [cline_win, chatgpt_win]
+
+        # filter_windows_for_mode must strictly isolate chatgpt vs cline hosts
+        self.assertEqual(mod.filter_windows_for_mode(wins, "chatgpt"), [chatgpt_win])
+        self.assertEqual(mod.filter_windows_for_mode([cline_win], "chatgpt"), [])
+        self.assertEqual(mod.filter_windows_for_mode(wins, "cline"), [cline_win])
+        self.assertEqual(mod.filter_windows_for_mode([chatgpt_win], "cline"), [])
+        self.assertTrue(mod.host_mode_mismatch("chatgpt", "cline"))
+        self.assertTrue(mod.host_mode_mismatch("cline", "chatgpt"))
+        self.assertFalse(mod.host_mode_mismatch("chatgpt", "chatgpt"))
+        self.assertFalse(mod.host_mode_mismatch("auto", "cline"))
+
+        # _pick_window in chatgpt mode must return None instead of falling back to Cline Desktop!
+        w_chat = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w_chat.cfg = {"host_mode": "chatgpt", "project_name": ""}
+        w_chat.hwnd = None
+        w_chat.ui = mock.MagicMock()
+        with mock.patch.object(mod, "claimed", return_value=False):
+            self.assertIsNone(w_chat._pick_window([cline_win]))
+            self.assertEqual(w_chat._pick_window(wins), 2294004)
+
+        # _pick_window for Jobscraper-next (auto or cline) must never fall back to ChatGPT window!
+        w_job = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w_job.cfg = {"host_mode": "auto", "project_name": "Jobscraper-next"}
+        w_job.hwnd = None
+        w_job.ui = mock.MagicMock()
+        with mock.patch.object(mod, "claimed", return_value=False):
+            self.assertIsNone(w_job._pick_window([chatgpt_win]))
+            self.assertEqual(w_job._pick_window(wins), 8127306)
+
+        # _host_kind must inspect real window executable first even if cfg['host_mode'] == 'chatgpt'
+        w_real = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w_real.cfg = {"host_mode": "chatgpt"}
+        w_real.hwnd = 8127306
+        with mock.patch.object(mod, "process_exe_name", return_value="cline-app.exe"), \
+             mock.patch.object(w_real, "_window_title", return_value="Cline v0.0.52"):
+            self.assertEqual(w_real._host_kind(), "cline")
+
+        # _scan must refuse and stop if a mismatched hwnd is ever attached
+        w_scan = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w_scan.cfg = {"host_mode": "chatgpt"}
+        w_scan.hwnd = 8127306
+        w_scan._headless_thread = None
+        w_scan._logs = []
+        w_scan.log = lambda msg, level="info": w_scan._logs.append((level, msg))
+        stopped = []
+        w_scan._stop_watching = lambda: stopped.append(True)
+        with mock.patch.object(w_scan, "_host_kind", return_value="cline"):
+            w_scan._scan()
+        self.assertEqual(stopped, [True])
+        self.assertTrue(any("Refusing mismatched host window" in m for _, m in w_scan._logs))
+
+
+if __name__ == "__main__":
+    unittest.main()

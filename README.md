@@ -156,3 +156,7 @@ Stop watching, then choose **15-hour preset**. It applies to existing saved conf
 ### Composer focus recovery
 
 Cline Desktop can expose the composer as a ComboBox whose editable descendant, rather than the wrapper, owns keyboard focus. The sender checks actual focused UIA runtime identity and ancestry, attempts bounded focus acquisition, verifies the editable field is empty and confirms exact readback before Enter. A proven pre-write focus failure defers for 15 seconds, with a three-attempt cap. Any uncertainty after writing still stops, leaving the draft untouched. The panel shows stopped/uncertain status rather than a stale idle message. This does not yet pin a specific conversation ID; real desktop canary remains required.
+
+### Headless supervisor anti-stall & RAM alignment
+
+When `headless_attach` is active, `_run_headless_process` persists `_last_headless_tail` across turns so `_collect_supervisor_guidance` catches repeated row IDs (`best_*`, `harvest_*`, `autoaply_*`, `hunt_*`) and injects `ANTI-STALL` park directives on repeat turns. Supervisor cleanup and Chrome CDP 9333 restarts honor the configured `minimum_free_ram_mib` floor rather than colliding with fixed higher fallbacks.

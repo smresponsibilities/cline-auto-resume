@@ -934,6 +934,11 @@ with tempfile.TemporaryDirectory() as s_tmp:
     check("cached _collect_supervisor_guidance returns string instead of raw list",
           isinstance(s_cached, str) and "[SUPERVISOR] GOAL applied=1191" in s_cached and not d_cached,
           (type(s_cached), s_cached))
+    ws_sup._collect_supervisor_guidance("stuck on best_1798227991518_2e1975 MISSING_REQUIRED")
+    s_repeat, _ = ws_sup._collect_supervisor_guidance("still retrying best_1798227991518_2e1975")
+    check("supervisor ANTI-STALL detects repeated best_* row IDs across headless tails",
+          "ANTI-STALL:" in s_repeat and "best_1798227991518_2e1975" in s_repeat and "--park best_1798227991518_2e1975" in s_repeat,
+          s_repeat)
 
     # 7. Active external Earlier session blocks cmdline fallback during blank UIA reload
     wb_iso = MonitorWorker(queue.Queue(), {
