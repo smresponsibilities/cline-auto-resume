@@ -1970,10 +1970,27 @@ class ClineUI:
                     except Exception as exc:
                         raise RuntimeError("Text write outcome uncertain; inspect the draft") from exc
             if not wrote_value:
-                if not set_clipboard_text(text):
-                    raise BeforeWriteDeferred("Could not paste the message")
-                self.worker.guard.mark_own_input()
-                auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.12)
+                chunks = [text]
+                if host_kind == "chatgpt" and len(text) > 900:
+                    chunks = []
+                    cur = ""
+                    for line in text.splitlines(keepends=True):
+                        if len(cur) + len(line) > 850 and cur:
+                            chunks.append(cur)
+                            cur = ""
+                        while len(line) > 850:
+                            chunks.append(line[:850])
+                            line = line[850:]
+                        cur += line
+                    if cur:
+                        chunks.append(cur)
+                for ci, chunk in enumerate(chunks):
+                    if not set_clipboard_text(chunk):
+                        raise BeforeWriteDeferred("Could not paste the message")
+                    self.worker.guard.mark_own_input()
+                    auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.12)
+                    if ci + 1 < len(chunks):
+                        time.sleep(0.06)
         matched = False
         # Electron/ProseMirror UIA ValuePattern can lag 0.8-2.0s committing ~2KB pastes with URL pills.
         for _ in range(25):
@@ -2809,12 +2826,19 @@ class MonitorWorker(threading.Thread):
             batch_script = os.path.join(ws, "scratch", "cu-run-batch.mjs")
             if os.path.isfile(batch_script):
                 try:
-                    p = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote"], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
-                    out = p.stdout or ""
-                    m_cnt = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", out)
-                    if m_cnt:
-                        notes.append(f"fast_eligible={m_cnt.group(1)}")
-                        if int(m_cnt.group(1)) == 0:
+                    p_all = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote"], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
+                    out_all = p_all.stdout or ""
+                    m_all = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", out_all)
+                    lane_ats = str(self.cfg.get("lane1_ats") or "ashby,greenhouse,teamtailor,recruitee").strip()
+                    p_lane = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote", "--ats", lane_ats], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
+                    m_lane = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", p_lane.stdout or "")
+                    all_cnt = int(m_all.group(1)) if m_all else None
+                    lane_cnt = int(m_lane.group(1)) if m_lane else all_cnt
+                    if lane_cnt is not None:
+                        notes.append(f"fast_eligible={lane_cnt} (all_fast={all_cnt if all_cnt is not None else lane_cnt})")
+                        if lane_cnt == 0 and all_cnt and all_cnt > 0:
+                            notes.append("lane_ats=0 but all_fast>0 -> run without --ats restriction (smartrecruiters/lever/breezy available)")
+                        elif (all_cnt if all_cnt is not None else lane_cnt) == 0:
                             notes.append("pool=0 -> run harvest with HARVEST_MAX_BOARDS=300 first!")
                 except Exception:
                     pass
@@ -2949,10 +2973,20 @@ class MonitorWorker(threading.Thread):
             return
         goal_marker = str(self.cfg.get("goal_done_marker") or "GOAL REACHED")
         if self.cfg.get("goal") and (exact_marker(last_assistant, goal_marker) or exact_marker(done_text, goal_marker)):
-            self.goal_acknowledged = True
-            self.log(f"Headless turn{lane_label} verified goal completion marker; stopping watcher cleanly.")
-            self._stop_watching()
-            return
+            ws_chk = self._workspace_dir()
+            goal_script = os.path.join(ws_chk, "scripts", "goal-status.mjs") if ws_chk else ""
+            verified_done = not (goal_script and os.path.isfile(goal_script))
+            if not verified_done:
+                try:
+                    _, verified_done = self._collect_supervisor_guidance("")
+                except Exception:
+                    verified_done = False
+            if verified_done:
+                self.goal_acknowledged = True
+                self.log(f"Headless turn{lane_label} verified goal completion marker; stopping watcher cleanly.")
+                self._stop_watching()
+                return
+            self.log(f"Ignored premature {goal_marker!r} marker{lane_label} because goal-status.mjs target is not reached.", "warn")
         err_blob = "\n".join(errors)
         if err_blob and any(AUTH_ERROR.search(e) for e in errors):
             self.log(f"Headless authentication error{lane_label} ({errors[0][:120]}); fix provider auth manually.", "warn")

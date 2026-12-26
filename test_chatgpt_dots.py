@@ -647,6 +647,100 @@ class TestChatGPTAndDots(unittest.TestCase):
             self.assertEqual(w.goal_sends, 1)
             self.assertFalse(w.manual_send_pending)
 
+    def test_chatgpt_long_prompt_chunks_clipboard_paste_to_avoid_file_attachment(self):
+        w = mock.Mock()
+        w.cfg = {"host_mode": "chatgpt", "dry_run": False}
+        w.guard = mock.Mock()
+        w.guard.user_busy.return_value = False
+        w.claim = object()
+        w.MONITORING = mod.MonitorWorker.MONITORING
+        w.state = mod.MonitorWorker.MONITORING
+        w._stop_event = mock.Mock()
+        w._stop_event.is_set.return_value = False
+        w.cmds = mock.Mock()
+        w.cmds.empty.return_value = True
+        w.run_deadline = None
+        w.hwnd = 2294004
+        w._host_kind.return_value = "chatgpt"
+        w._focus_window = lambda hwnd: None
+        ui = mod.ClineUI(w)
+
+        class FakeCtrl:
+            def __init__(self):
+                self._rid = [99, 1]
+            def GetRuntimeId(self):
+                return self._rid
+            def SetFocus(self):
+                return None
+
+        ctrl = FakeCtrl()
+        prompt = mod.Node("Message", "EditControl", (100, 100, 500, 200), control=ctrl)
+        long_payload = ("Line of instructions for Wave.\n" * 60).strip()  # ~1800 chars > 900
+        pasted_chunks = []
+        keys = []
+
+        class _FakeUser32:
+            def GetForegroundWindow(self):
+                return 2294004
+
+        reads = iter(["Send a message", "Send a message", "Send a message", long_payload, long_payload])
+        with mock.patch.object(mod, "_FocusCoordinator", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)), \
+             mock.patch.object(mod, "user32", _FakeUser32()), \
+             mock.patch.object(ui, "_focused_editor", return_value=ctrl), \
+             mock.patch.object(ui, "_value", side_effect=lambda n: next(reads, long_payload)), \
+             mock.patch.object(mod, "set_clipboard_text", side_effect=lambda t: (pasted_chunks.append(t), True)[1]), \
+             mock.patch("uiautomation.SendKeys", side_effect=lambda k, **kw: keys.append(k)), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            ui.send(prompt, long_payload)
+
+        self.assertGreaterEqual(len(pasted_chunks), 2)
+        self.assertTrue(all(len(c) <= 850 for c in pasted_chunks))
+        self.assertEqual("".join(pasted_chunks), long_payload)
+        self.assertEqual(keys[-1], "{Enter}")
+        self.assertEqual(keys.count("{Ctrl}v"), len(pasted_chunks))
+
+    def test_headless_ignores_premature_goal_marker_when_goal_status_unmet(self):
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            scripts_dir = os.path.join(td, "scripts")
+            os.makedirs(scripts_dir, exist_ok=True)
+            with open(os.path.join(scripts_dir, "goal-status.mjs"), "w", encoding="utf-8") as f:
+                f.write("// dummy\n")
+            w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+            w.cfg = dict(mod.DEFAULT_CONFIG)
+            w.cfg.update({"host_mode": "cline", "workspace_dir": td, "goal": "Reach 10000", "goal_done_marker": "GOAL REACHED"})
+            w._stop_event = mock.Mock()
+            w._stop_event.is_set.return_value = False
+            w._headless_lock = __import__("threading").Lock()
+            w._headless_proc = None
+            w.hwnd = None
+            w.goal_sends = 1
+            w.chat_sends = 1
+            w.goal_acknowledged = False
+            w.retry_count = 0
+            w.network_retry_count = 0
+            w.concurrent_retry_count = 0
+            w.idle_since = None
+            w._last_headless_tail = ""
+            w.log = mock.Mock()
+            w.emit = lambda *a, **k: None
+            w._release_slot = lambda *a, **k: None
+            w._collect_supervisor_guidance = lambda tail="": ("[SUPERVISOR] GOAL applied=1548 target=10000", False)
+            stopped = []
+            w._stop_watching = lambda: stopped.append(True)
+
+            fake_proc = mock.Mock()
+            fake_proc.pid = 99999
+            fake_proc.poll.return_value = 0
+            fake_proc.wait.return_value = 0
+            fake_proc.stdout = io.StringIO('{"type":"text","text":"Quoted marker:\\nGOAL REACHED"}\n')
+            fake_proc.stderr = io.StringIO("")
+            with mock.patch("subprocess.Popen", return_value=fake_proc):
+                w._run_headless_process("cline-cli.exe", td, "prompt", "no_host_window")
+            self.assertEqual(stopped, [])
+            self.assertFalse(w.goal_acknowledged)
+
 
 if __name__ == "__main__":
     unittest.main()

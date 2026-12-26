@@ -119,10 +119,13 @@ class TestTwoTabsSingleDotAndNightMode(unittest.TestCase):
         self.assertFalse(data["pause_on_low_ram"])
         self.assertTrue(data["restore_minimized_when_idle"])
         msg_low = data["message"].lower()
-        self.assertTrue("3 parallel helpers" in msg_low or "three gpt-6.2 astra ultra helpers in parallel" in msg_low)
+        self.assertTrue("3 parallel helpers" in msg_low or "3 gpt-6.2 astra ultra helpers" in msg_low)
         self.assertIn("clickless", msg_low)
         self.assertIn("omniscrobbler", msg_low)
+        self.assertIn("separately", msg_low)
+        self.assertIn("buypeetal", msg_low)
         self.assertIn("jobscraper", msg_low)
+        self.assertLess(len(data["message"]), 1600)
         self.assertNotIn("6 instant", msg_low)
 
     def test_gui_two_tabs_single_dot_and_night_repair(self):
