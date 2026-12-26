@@ -2756,6 +2756,13 @@ class MonitorWorker(threading.Thread):
                     if m_cnt and int(m_cnt.group(1)) < 12 and (now - getattr(self, "_last_harvest_at", 0.0)) >= 1500.0:
                         self._last_harvest_at = now
                         tsx_cli = os.path.join(ws, "node_modules", "tsx", "dist", "cli.mjs")
+                        best_script = os.path.join(ws, "scripts", "harvest-best-jobs.ts")
+                        if os.path.isfile(tsx_cli) and os.path.isfile(best_script):
+                            try:
+                                subprocess.run(["node", tsx_cli, best_script, "--with-hiringcafe-cdp", "--apply-db"], cwd=ws, timeout=55, creationflags=no_win, capture_output=True)
+                                self.log("Supervisor ran harvest-best-jobs (--with-hiringcafe-cdp --apply-db).")
+                            except Exception:
+                                pass
                         harvest_script = os.path.join(ws, "scripts", "harvest-100-hourly-jobs.ts")
                         if os.path.isfile(tsx_cli) and os.path.isfile(harvest_script):
                             h_env = dict(os.environ)
@@ -3228,7 +3235,8 @@ class MonitorWorker(threading.Thread):
             return
         checkpoint = read_checkpoint(self.cfg.get("handover_checkpoint_path", ""))
         two_lane_ok = self._can_divide_two_lanes(activity)
-        lane1_ats = str(self.cfg.get("lane1_ats") or "ashby,greenhouse,teamtailor,recruitee").strip() if two_lane_ok else ""
+        lane_pool_empty = "fast_eligible=0" in (sup_note or "")
+        lane1_ats = str(self.cfg.get("lane1_ats") or "ashby,greenhouse,teamtailor,recruitee").strip() if (two_lane_ok and not lane_pool_empty) else ""
         lane_info = {"lane": 0, "total_lanes": 2 if two_lane_ok else 1, "ats": lane1_ats, "claim_owner": "headless-lane-1"}
         prompt = build_headless_prompt(self.cfg, sup_note=sup_note, checkpoint_text=checkpoint, lane_info=lane_info)
         if self.cfg.get("dry_run"):
