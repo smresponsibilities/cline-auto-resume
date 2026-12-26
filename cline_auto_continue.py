@@ -4453,8 +4453,14 @@ class App(tk.Tk):
                         elif self.worker._headless_ready():
                             self._autostart_pending = False
                             self._save_options()
+                            self._cline_expected_active = True
+                            self._cline_user_stopped = False
+                            self._cline_last_hwnd = None
+                            self._cline_repair_at = 0.0
                             self.worker.command("select_window", None)
                             self.worker.command("start")
+                            if self.night_mode_var.get():
+                                self._write_night_heartbeat(user_stopped=False)
                         else:
                             now_w = time.monotonic()
                             if now_w - getattr(self, "_last_autostart_wait_log", 0.0) >= 60.0:
