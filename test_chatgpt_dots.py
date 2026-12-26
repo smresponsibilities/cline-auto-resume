@@ -583,6 +583,70 @@ class TestChatGPTAndDots(unittest.TestCase):
         self.assertEqual(lane.selected_hwnd, 888001)
         lane.start_watching.assert_called_once_with(888001)
 
+    def test_manual_send_retries_after_focus_deferral_without_1200s_reset(self):
+        import queue as _q
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "idle_quiet_s": 1200, "dry_run": False, "network_probe_on_send": False})
+        w.hwnd = 2294004
+        w.claim = object()
+        w.cmds = _q.Queue()
+        w._stop_event = mock.MagicMock()
+        w._stop_event.is_set.return_value = False
+        w.state = w.MONITORING
+        w.guard = mod.InputGuard(10)
+        w.free_ram_mib = 2000
+        w.low_ram = False
+        w.ram_wait_logged = False
+        w.focus_deferrals = 0
+        w.focus_retry_at = 0.0
+        w.manual_send_pending = False
+        w.next_scan = 0.0
+        w.goal_sends = 0
+        w.chat_sends = 0
+        w.goal_sent = False
+        w.pending_send = False
+        w.pending_since = None
+        w.pending_tail = ""
+        w.goal_acknowledged = False
+        w.idle_since = time.monotonic() - 10  # only 10s elapsed of 1200s wait
+        w.retry_count = 0
+        w.network_retry_count = 0
+        w._last_cleanup_at = time.monotonic()
+        w.log = lambda *a, **k: None
+        w._emits = []
+        w.emit = lambda k, d=None: w._emits.append((k, d))
+        w._host_kind = lambda hwnd=None: "chatgpt"
+        w._workspace_ok = lambda st: True
+        w._collect_supervisor_guidance = lambda tail: ("", False)
+
+        prompt_node = mod.Node("Message", "EditControl", (714, 1009, 1487, 1054), control=object())
+        fake_state = mod.WebviewState(prompt=prompt_node)
+        w.ui = mock.Mock()
+        w.ui.snapshot.return_value = object()
+        w.ui.webview_root.return_value = object()
+        w.ui._value.return_value = "Send a message"
+        w.ui.send.side_effect = [mod.BeforeWriteDeferred("Composer focus not verified"), True]
+
+        with mock.patch.object(mod, "read_state", return_value=fake_state), \
+             mock.patch.object(mod, "last_assistant_text", return_value="tail"):
+            w._send_now()
+            self.assertTrue(w.manual_send_pending)
+            self.assertGreater(w.guard.sending_until, time.monotonic())
+            self.assertEqual(w.goal_sends, 0)
+
+            # Before focus_retry_at expires, _handle_send must emit focus_retry, NOT "in 1186s"
+            w._handle_send(fake_state)
+            last_act = [d for k, d in w._emits if k == "status"][-1]
+            self.assertEqual(last_act["action"], "focus_retry")
+            self.assertIn("retrying in", last_act["limit"])
+
+            # Once focus_retry_at elapses, _handle_send retries even though idle_since is only 10s (<1200s)
+            w.focus_retry_at = time.monotonic() - 1.0
+            w._handle_send(fake_state)
+            self.assertEqual(w.goal_sends, 1)
+            self.assertFalse(w.manual_send_pending)
+
 
 if __name__ == "__main__":
     unittest.main()

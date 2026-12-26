@@ -2227,6 +2227,7 @@ class MonitorWorker(threading.Thread):
         self.goal_acknowledged = False
         self.focus_deferrals = 0
         self.focus_retry_at = 0.0
+        self.manual_send_pending = False
         self.free_ram_mib = None
         self.low_ram = False
         self.ram_wait_logged = False
@@ -2590,6 +2591,7 @@ class MonitorWorker(threading.Thread):
         self.goal_acknowledged = False
         self.focus_deferrals = 0
         self.focus_retry_at = 0.0
+        self.manual_send_pending = False
         self.free_ram_mib = None
         self.low_ram = False
         self.ram_wait_logged = False
@@ -3575,10 +3577,15 @@ class MonitorWorker(threading.Thread):
             self.idle_since = now
             if quiet_s > 0:
                 self.log(f"Task idle; waiting {quiet_s} s before sending continue message.")
-        if now >= self.focus_retry_at and now - self.idle_since >= quiet_s:
-            self.log(f"Task idle for {quiet_s} s; sending the continue message.")
+        manual = bool(getattr(self, "manual_send_pending", False))
+        ready = manual or (now - self.idle_since >= quiet_s)
+        if now >= self.focus_retry_at and ready:
+            if manual:
+                self.log("Retrying queued manual resume message.")
+            else:
+                self.log(f"Task idle for {quiet_s} s; sending the continue message.")
             self._send_message()
-        elif now - self.idle_since >= quiet_s and now < self.focus_retry_at:
+        elif ready and now < self.focus_retry_at:
             wait_s = max(1, int(self.focus_retry_at - now + 0.999))
             self.emit("status", dict(action="focus_retry", busy=False, limit=f"retrying in {wait_s}s", reset=None))
         else:
@@ -3611,6 +3618,9 @@ class MonitorWorker(threading.Thread):
         if state.approve is not None or state.resume is not None or state.retry is not None:
             self.log("A button is pending; use Resume now only for idle chats.", "warn")
             return
+        self.manual_send_pending = True
+        self.focus_retry_at = 0.0
+        self.guard.mark_own_input(hold_s=4.0)
         self.log("Manual resume: sending the message.")
         self._send_message()
 
@@ -3706,6 +3716,7 @@ class MonitorWorker(threading.Thread):
                     raise BeforeWriteDeferred("Composer still holds unsent draft after Enter/Send; retrying cleanly")
             self.focus_deferrals = 0
             self.focus_retry_at = 0.0
+            self.manual_send_pending = False
             self.goal_sent = True
             self.goal_sends += 1
             self.chat_sends += 1
@@ -3719,6 +3730,7 @@ class MonitorWorker(threading.Thread):
             self.pending_send = False
             self.pending_since = None
             self.focus_retry_at = time.monotonic() + 15
+            self.next_scan = min(getattr(self, "next_scan", 0.0) or self.focus_retry_at, self.focus_retry_at + 0.25)
             self.log("Send deferred safely (focus cap preserved): %s" % exc)
             self.emit("status", dict(action="focus_retry", busy=False, limit=None, reset=None))
             return False
@@ -3746,6 +3758,7 @@ class MonitorWorker(threading.Thread):
                     self._stop_watching()
             else:
                 self.emit("status", dict(action="focus_retry", busy=False, limit=None, reset=None))
+            self.next_scan = min(getattr(self, "next_scan", 0.0) or self.focus_retry_at, self.focus_retry_at + 0.25)
             return False
         except RuntimeError as exc:
             self.log(f"Send failed: {exc}", "warn")
@@ -3911,6 +3924,7 @@ class MonitorWorker(threading.Thread):
         """Anything pending (button, notice, busy turn) resets the idle clock."""
         if state.busy or state.approve or state.retry or state.resume or state.limit_phrase:
             self.idle_since = None
+            self.manual_send_pending = False
         if self.pending_send and (state.busy or state.retry or state.resume or state.limit_phrase or state.context_phrase or state.auth_error or (tail and tail != self.pending_tail)):
             self.pending_send = False
             self.pending_since = None
