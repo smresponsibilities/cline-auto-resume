@@ -256,6 +256,7 @@ def _normalize_dots_slot_cfg(slot_cfg, default_cfg, slot_idx):
     cfg["auto_resume"] = True
     cfg["auto_retry"] = True
     cfg["auto_continue"] = True
+    cfg["restore_minimized_when_idle"] = True
     cfg["idle_quiet_s"] = int(cfg.get("idle_quiet_s") or DOTS_DEFAULT_IDLE_S)
     if cfg["idle_quiet_s"] <= 0:
         cfg["idle_quiet_s"] = DOTS_DEFAULT_IDLE_S
@@ -522,7 +523,7 @@ class DotsPanel:
                     self.app._append_log(f"[Dot] {line}")
                 elif kind == "status":
                     action = data.get("action", "observe")
-                    if action == "stopped" and lane.last_action == "limit_stopped":
+                    if action == "stopped" and lane.last_action in ("limit_stopped", "host_lost"):
                         continue
                     lane.last_action = action
                     lim = f" ({data['limit'][:45]})" if data.get("limit") else ""
@@ -537,7 +538,29 @@ class DotsPanel:
                         self.app._append_log("[NIGHT-REPAIR] Dot watcher stopped unexpectedly; restarting in 8s.", "warn")
                     elif now >= lane.repair_scheduled_at:
                         lane.repair_scheduled_at = 0.0
-                        if lane.selected_hwnd:
+                        if lane.last_action == "host_lost":
+                            self.refresh_windows()
+                            hwnd_set = {h for h, _, _ in self.chat_windows}
+                            target_h = lane.selected_hwnd if lane.selected_hwnd in hwnd_set else None
+                            if target_h is None and self.chat_windows:
+                                assigned = assign_distinct_chatgpt_windows(self.chat_windows, self.mod, MAX_DOTS_LANES)
+                                if assigned:
+                                    target_h = assigned[0][0]
+                            if target_h is None:
+                                last_launch = getattr(lane, "_launch_attempted_at", 0.0)
+                                if now - last_launch >= 45.0:
+                                    lane._launch_attempted_at = now
+                                    self.mod.launch_chatgpt_or_dots_app()
+                                    self.app._append_log("[NIGHT-REPAIR] ChatGPT/Dot window closed; relaunching app and retrying in 12s.", "warn")
+                                lane.repair_scheduled_at = now + 12.0
+                                item["status_var"].set("NIGHT-REPAIR — waiting for ChatGPT/Dot window...")
+                            else:
+                                lane._launch_attempted_at = 0.0
+                                lane.selected_hwnd = target_h
+                                lane.last_action = "restarting"
+                                lane.start_watching(target_h)
+                                self.app._append_log(f"[NIGHT-REPAIR] Reattached Dot watcher (hwnd={target_h}).")
+                        elif lane.selected_hwnd:
                             lane.start_watching(lane.selected_hwnd)
                             self.app._append_log(f"[NIGHT-REPAIR] Restarted Dot watcher (hwnd={lane.selected_hwnd}).")
 
@@ -559,7 +582,16 @@ class DotsPanel:
         lane = item["lane"]
         saved_h = (hwnd_map or {}).get(str(lane.slot_id))
         h = saved_h if (saved_h in hwnd_set) else (avail[0] if avail else None)
-        return 1 if (h and self.start_lane(lane, item["win_box"], item["idle_var"], hwnd_override=h)) else 0
+        if h:
+            return 1 if self.start_lane(lane, item["win_box"], item["idle_var"], hwnd_override=h) else 0
+        self.mod.launch_chatgpt_or_dots_app()
+        lane.expected_active = True
+        lane.user_stopped = False
+        lane.last_action = "host_lost"
+        lane._launch_attempted_at = time.monotonic()
+        lane.repair_scheduled_at = time.monotonic() + 12.0
+        item["status_var"].set("NIGHT-REPAIR — waiting for ChatGPT/Dot window...")
+        return 1
 
     def shutdown(self):
         for lane in self.lanes:

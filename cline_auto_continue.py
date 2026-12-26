@@ -223,6 +223,7 @@ for _dll, _name, _restype, _args in (
     (user32, "GetForegroundWindow", ctypes.wintypes.HWND, []),
     (user32, "SetForegroundWindow", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND]),
     (user32, "BringWindowToTop", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND]),
+    (user32, "SetWindowPos", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND, ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.wintypes.UINT]),
     (user32, "AttachThreadInput", ctypes.wintypes.BOOL, [ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.wintypes.BOOL]),
     (user32, "IsWindow", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND]),
     (user32, "IsWindowVisible", ctypes.wintypes.BOOL, [ctypes.wintypes.HWND]),
@@ -1445,6 +1446,7 @@ def find_new_session_button(nodes, chat_left=0, host_kind="cline"):
 class WebviewState:
     """What one scan of the Cline webview found."""
     prompt: object = None
+    send: object = None
     approve: object = None
     retry: object = None
     resume: object = None
@@ -1506,6 +1508,7 @@ def read_state(root, goal_marker=None, host_kind="cline"):
         approve = None
     state = WebviewState(
         prompt=prompt,
+        send=send_btn,
         approve=approve,
         retry=button_by_names(pane_nodes, retry_names),
         resume=button_by_names(pane_nodes, resume_names),
@@ -2393,14 +2396,24 @@ class MonitorWorker(threading.Thread):
             return None
 
     def _focus_window(self, hwnd):
-        if user32.GetForegroundWindow() == hwnd:
+        if user32.GetForegroundWindow() == hwnd and not (getattr(user32, "IsIconic", None) and user32.IsIconic(hwnd)):
             return
-        if self.cfg.get("restore_minimized_when_idle") and getattr(user32, "IsIconic", None) and user32.IsIconic(hwnd):
-            show_win = getattr(user32, "ShowWindow", None)
-            if show_win:
+        show_win = getattr(user32, "ShowWindow", None)
+        if self.cfg.get("restore_minimized_when_idle"):
+            if getattr(user32, "IsIconic", None) and user32.IsIconic(hwnd) and show_win:
                 show_win(hwnd, 9)
+            elif getattr(user32, "IsWindowVisible", None) and not user32.IsWindowVisible(hwnd) and show_win:
+                show_win(hwnd, 4)
         user32.SetForegroundWindow(hwnd)
         if user32.GetForegroundWindow() != hwnd:
+            set_pos = getattr(user32, "SetWindowPos", None)
+            if set_pos:
+                try:
+                    # Raise covered ChatGPT/host windows when Chrome 9333 overlaps them.
+                    set_pos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                    set_pos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                except Exception:
+                    pass
             fg = user32.GetForegroundWindow()
             get_tid = getattr(user32, "GetWindowThreadProcessId", None)
             attach = getattr(user32, "AttachThreadInput", None)
@@ -2420,6 +2433,11 @@ class MonitorWorker(threading.Thread):
                         finally:
                             if attached:
                                 attach(our_tid, fg_tid, False)
+                except Exception:
+                    pass
+            if user32.GetForegroundWindow() != hwnd and bring_top:
+                try:
+                    bring_top(hwnd)
                 except Exception:
                     pass
         time.sleep(0.2)
@@ -2656,9 +2674,18 @@ class MonitorWorker(threading.Thread):
                 self.log("Watch deadline reached; stopping without interrupting active chat.", "warn")
                 self._stop_watching()
                 return
-        if time.monotonic() < self.next_scan:
+        now_mono = time.monotonic()
+        if now_mono < self.next_scan:
             return
-        self.next_scan = time.monotonic() + self.cfg.get("scan_interval_s", 20)
+        next_scan = now_mono + self.cfg.get("scan_interval_s", 20)
+        if self.focus_retry_at > now_mono:
+            next_scan = min(next_scan, max(now_mono + 1.0, self.focus_retry_at + 0.25))
+        quiet_s = int(self.cfg.get("idle_quiet_s", 180) or 0)
+        if self.idle_since is not None and quiet_s > 0:
+            rem_at = self.idle_since + quiet_s
+            if rem_at > now_mono:
+                next_scan = min(next_scan, max(now_mono + 1.0, rem_at + 0.25))
+        self.next_scan = next_scan
         self._scan()
 
     def _workspace_dir(self):
@@ -3252,6 +3279,10 @@ class MonitorWorker(threading.Thread):
             self.wrong_workspace_logged = None
             if self._headless_ready():
                 self._tick_headless("no_host_window")
+            else:
+                self.log(f"{short_host} host window closed; triggering recovery.", "warn")
+                self.emit("status", dict(action="host_lost", busy=False, limit="Host window closed", reset=None))
+                self._stop_watching()
             return
         if self.hwnd and not user32.IsWindowVisible(self.hwnd):
             if self._headless_ready():
@@ -3289,13 +3320,28 @@ class MonitorWorker(threading.Thread):
                     )
                     self._tick_headless(reason)
                     return
-                now = time.monotonic()
-                if now - getattr(self, "_last_hidden_warn_at", 0.0) >= 120.0:
-                    self._last_hidden_warn_at = now
-                    self.log(f"Host window (hwnd={self.hwnd}) UIA unavailable ({msg_exc}) — keep {short_host} visible so UIA can read & hand over.", "warn")
-                self.emit("status", dict(action="host_hidden", busy=None, limit="Host covered/UIA incomplete — keep visible", reset=None))
-                return
-            raise
+                now_cov = time.monotonic()
+                root = None
+                if (host_kind_early == "chatgpt" and self.cfg.get("restore_minimized_when_idle")
+                        and not self.guard.user_busy()
+                        and now_cov - getattr(self, "_last_cover_recover_at", 0.0) >= 45.0):
+                    self._last_cover_recover_at = now_cov
+                    try:
+                        import uiautomation as auto
+                        self._focus_window(self.hwnd)
+                        wake_accessibility(auto.ControlFromHandle(self.hwnd))
+                        root = self.ui.snapshot()
+                    except Exception:
+                        root = None
+                if root is None:
+                    now = time.monotonic()
+                    if now - getattr(self, "_last_hidden_warn_at", 0.0) >= 120.0:
+                        self._last_hidden_warn_at = now
+                        self.log(f"Host window (hwnd={self.hwnd}) UIA unavailable ({msg_exc}) — keep {short_host} visible so UIA can read & hand over.", "warn")
+                    self.emit("status", dict(action="host_hidden", busy=None, limit="Host covered/UIA incomplete — keep visible", reset=None))
+                    return
+            else:
+                raise
         host_kind = self._host_kind()
         unlimited = self._is_unlimited()
         doc = self.ui.webview_root(root)
@@ -3532,6 +3578,9 @@ class MonitorWorker(threading.Thread):
         if now >= self.focus_retry_at and now - self.idle_since >= quiet_s:
             self.log(f"Task idle for {quiet_s} s; sending the continue message.")
             self._send_message()
+        elif now - self.idle_since >= quiet_s and now < self.focus_retry_at:
+            wait_s = max(1, int(self.focus_retry_at - now + 0.999))
+            self.emit("status", dict(action="focus_retry", busy=False, limit=f"retrying in {wait_s}s", reset=None))
         else:
             rem_s = max(0, int(quiet_s - (now - self.idle_since) + 0.999))
             self.emit("status", dict(action="send", busy=False, limit=f"in {rem_s}s", reset=None))
@@ -3625,6 +3674,36 @@ class MonitorWorker(threading.Thread):
                 self.pending_since = time.monotonic()
                 self.pending_send = True
             self.ui.send(state.prompt, message)
+            if host_kind == "chatgpt" and not self.cfg.get("dry_run"):
+                cleared = False
+                for _ in range(6):
+                    cur_v = self.ui._value(state.prompt)
+                    if cur_v is None or is_composer_empty(cur_v, host_kind=host_kind):
+                        cleared = True
+                        break
+                    time.sleep(0.25)
+                if not cleared:
+                    send_btn = getattr(state, "send", None)
+                    if send_btn is None:
+                        try:
+                            fresh_doc = self.ui.webview_root(self.ui.snapshot(), host_kind=host_kind)
+                            if fresh_doc is not None:
+                                send_btn = getattr(read_state(fresh_doc, host_kind=host_kind), "send", None)
+                        except Exception:
+                            send_btn = None
+                    if send_btn is not None:
+                        try:
+                            self.ui.click(send_btn, lock_focus=True)
+                        except Exception:
+                            pass
+                        for _ in range(6):
+                            cur_v = self.ui._value(state.prompt)
+                            if cur_v is None or is_composer_empty(cur_v, host_kind=host_kind):
+                                cleared = True
+                                break
+                            time.sleep(0.25)
+                if not cleared:
+                    raise BeforeWriteDeferred("Composer still holds unsent draft after Enter/Send; retrying cleanly")
             self.focus_deferrals = 0
             self.focus_retry_at = 0.0
             self.goal_sent = True
@@ -3657,6 +3736,11 @@ class MonitorWorker(threading.Thread):
                     self.focus_retry_at = time.monotonic() + 30
                     self._release_slot()
                     self._tick_headless("focus_blocked")
+                elif self._is_unlimited():
+                    self.log("Focus retry cap reached on unlimited ChatGPT/Dots; backing off 60s instead of stopping.", "warn")
+                    self.focus_deferrals = 0
+                    self.focus_retry_at = time.monotonic() + 60
+                    self.emit("status", dict(action="focus_retry", busy=False, limit="backoff 60s", reset=None))
                 else:
                     self.log("Focus retry cap reached; select the intended chat and restart.", "warn")
                     self._stop_watching()
@@ -4453,6 +4537,7 @@ class App(tk.Tk):
             "headless_wait": "Headless attach armed — waiting cleanly before next turn.",
             "desktop_active": "Background session active in hub — waiting before headless attach.",
             "stopped": "IDLE — watcher stopped.",
+            "host_lost": "Host window closed — auto-repairing...",
             "limit_stopped": "LIMIT REACHED — stopped cleanly.",
             "send_uncertain": "STOPPED — inspect composer before restarting.",
             "goal_done": "GOAL REACHED — stopped watching.",

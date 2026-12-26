@@ -6,9 +6,9 @@
   "watch_browser_chatgpt": true,
   "project_name": "",
   "auto_start": false,
-  "scan_interval_s": 30,
+  "scan_interval_s": 10,
   "send_delay_after_reset_s": 30,
-  "message": "Continue autonomously on our 1 OpenAI Dot orchestrator using at most 3 parallel helpers per wave on this 20-minute (1200s) cadence. Do NOT touch Jobscraper-next.\n\nPrioritize and drive all 4 tracks to full completion:\n1. Clickless (smresponsibilities/clickless, PR #42 Homerow stack merged): resolve open PRs #41 (Windows capture null guard), #31 (release distribution), #29 (Chocolatey/binstall) + complete remaining Semantic & Homerow issues #16 (verified click actions), #17 (semantic search ranking), #18 (nested region scrolling), #19 (editable semantic aliases), #20 (permission-gated local vision fallback), #21 (macOS AX provider).\n2. Separately (smresponsibilities/separately, PR #22 & M5 merged, v0.3.0): finish v0.3.1 deferred items (isolated temp launcher dirs in tests/common/mod.rs, native Windows path separators in plan --json, 2 Windows symlink tests in link_diff) + complete Milestone 4 (SEP-040 macOS .app wrapper, SEP-041 <30MB tray UI, SEP-042 recipes-to-docs generator + CI guard, SEP-043 WinGet/Scoop/Homebrew Formula/AUR/Checksum/SBOM + physical Windows verification) so Separately is 100% complete.\n3. OmniScrobbler (smresponsibilities/omniscrobbler, PR #78 merged): audit & land PR #80 (reversible journal actions, resume links, MAL import), harden Windows Chromium/Firefox installed capture & Secure Preferences E2E, triage dependabot PRs, and ship release assets.\n4. SEO & Distribution: finalize Portfolio (smresponsibilities/smresponsibilities.github.io) PR #234 and #228 (watch Windows NTFS Postie/postie case collision), fix BuyPeetal (smresponsibilities/buypeetal) #10 (Swamimalai GI 64 validity -> 25 July 2036 in scripts/generate-clusters.mjs & tests/clusters.test.mjs), unblock Peetal #17/SEO, and ship verified package/directory distribution kits.\n\nWork optimistically slice by slice without waiting idly on CI, run local tests, and report exact SHAs, changed files, and test counts every turn.",
+  "message": "EXECUTE \u2014 Finish the three active product roadmaps.\n\nReuse the same three GPT-6.2 Astra Ultra helpers in parallel, one per project. Reuse the warm workspaces from smresponsibilities/Agent #21, the existing PRs, and the latest verified checkpoints. Recheck the actual remote heads before editing. Don\u2019t duplicate active work or substitute a model.\n1. Clickless \u2014 #43: Finish Windows Homerow-style semantic navigation. Prioritize continuous scoped scroll, editable labels tied to verified controls, and robust keyboard/search behavior. Keep explicit activation, live target validation, and fail-closed handling when focus or the target changes. Test real Windows behavior, including mixed DPI, when a supported host is available. Track macOS/Linux semantic providers separately; don\u2019t claim cross-platform parity from a Windows build.\n2. OmniScrobbler \u2014 #80: Work through the actual roadmap in dependency order. Finish connector accuracy, permissions, first-run and installed UX, and exact-package release acceptance before expanding into the remaining media, import/sync, and native tracks. Test installed Chromium and Firefox where supported. Report synthetic records, live-site behavior, and provider delivery as separate evidence. No real provider sends without approval.\n3. AndroidMocks \u2014 #8: Build a cohesive PoseKit-style workflow: set up a scene, author motion, then export it. Prioritize project recovery, motion editing, native MP4 correctness, and device polish over more preset variants. Use PoseKit as a workflow reference, not a source of art or branding. Keep MP4 disabled until an actual Android renderer/encoder run verifies frames, timestamps, cancellation, and cleanup. Host encoding and JVM tests do not clear that gate.\nHow to work:\n- Research deeply before tackling an unfamiliar or difficult milestone. Read the existing code and roadmap first, then search current official API docs, upstream source and issues, and firsthand engineering write-ups. Verify claims against the actual versions in the repo. Use the findings to build and test; don\u2019t stop at a research report.\n- Take the hardest actionable product blocker first. Combine the implementation, failure handling, end-to-end tests, and relevant docs into one cohesive batch. Don\u2019t pad the diff or split it into micro-commits and extra PRs.\n- Run focused checks while building, then the relevant full local suite before pushing. Verify the remote SHA matches the tested tree. Don\u2019t wait for hosted CI or blindly rerun failed jobs. Keep all required gates intact.\n- After a verified push, move to the next independent milestone within the run. If the environment blocks a gate, capture the exact failure, preserve the candidate, and pivot. Don\u2019t keep retrying the same failed setup or claim unrun tests passed.\n- Ping the coordinator only for a decision, access, or blocker you can\u2019t resolve. At the end, return PR, SHA, what shipped, tests and gaps, elapsed time, and the next milestone.\nCoordinator: delegate, then step back. Don\u2019t redo the helpers\u2019 work, poll them, or generate routine updates. Verify one consolidated receipt per wave and checkpoint it in Agent. No new schedule, merges, releases, deployments, store submissions, provider writes, or third-party outreach without separate approval. Never touch Jobscraper, jobscraper_hourly, or Jobscraper-next. And you do distribution too\n\nDont wait for mac ci its shitty",
   "auto_resume": true,
   "auto_approve": true,
   "auto_retry": true,
@@ -27,6 +27,7 @@
   "pause_on_low_ram": false,
   "resume_free_ram_mib": 550,
   "max_unknown_limit_minutes": 5,
+  "stop_on_limit": true,
   "send_ack_timeout_s": 180,
   "freeinference_daily_reset": false,
   "model_fallback_labels": [],
@@ -39,13 +40,14 @@
   "goal_max_sends": 500,
   "auto_handover": true,
   "handover_context_pct": 0,
+  "handover_after_sends": 0,
   "prefer_fresh_handover": true,
   "max_busy_minutes": 0,
   "max_concurrent_watchers": 2,
   "max_concurrent_requests": 2,
   "workspace_dir": "",
   "intelligent_supervision": false,
-  "restore_minimized_when_idle": false,
+  "restore_minimized_when_idle": true,
   "handover_checkpoint_path": "",
   "headless_attach": false,
   "headless_cli_path": "",
@@ -71,6 +73,5 @@
   "night_repair_cooldown_s": 15,
   "dots_slot_configs": [
     "chatgpt_dots_config.json"
-  ],
-  "stop_on_limit": true
+  ]
 }

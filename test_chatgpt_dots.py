@@ -455,6 +455,134 @@ class TestChatGPTAndDots(unittest.TestCase):
         self.assertFalse(lane.expected_active)
         self.assertEqual(lane.last_action, "limit_stopped")
 
+    def test_chatgpt_send_button_fallback_and_unsubmitted_retry(self):
+        import queue as _q
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "dry_run": False, "network_probe_on_send": False, "max_focus_deferrals": 3})
+        w.hwnd = 2294004
+        w.claim = object()
+        w.cmds = _q.Queue()
+        w._stop_event = mock.MagicMock()
+        w._stop_event.is_set.return_value = False
+        w.state = w.MONITORING
+        w.free_ram_mib = 2000
+        w.low_ram = False
+        w.ram_wait_logged = False
+        w.focus_deferrals = 0
+        w.focus_retry_at = 0.0
+        w.goal_sends = 0
+        w.chat_sends = 0
+        w.goal_sent = False
+        w.pending_send = False
+        w.pending_since = None
+        w.pending_tail = ""
+        w.goal_acknowledged = False
+        w.idle_since = time.monotonic() - 1250
+        w.retry_count = 0
+        w.network_retry_count = 0
+        w._last_cleanup_at = time.monotonic()
+        w.log = lambda *a, **k: None
+        w._emits = []
+        w.emit = lambda k, d=None: w._emits.append((k, d))
+        w._host_kind = lambda hwnd=None: "chatgpt"
+        w._workspace_ok = lambda st: True
+        w._collect_supervisor_guidance = lambda tail: ("", False)
+
+        # Case 1: Enter didn't clear composer -> Send button click submits and clears composer.
+        prompt_node = mod.Node("Message", "EditControl", (714, 1009, 1487, 1054), control=object())
+        send_node = mod.Node("Send", "ButtonControl", (1538, 1014, 1573, 1049), control=object())
+        fake_state = mod.WebviewState(prompt=prompt_node, send=send_node)
+        val_seq = iter(["stuck draft"] * 6 + ["Send a message"])
+        w.ui = mock.Mock()
+        w.ui.snapshot.return_value = object()
+        w.ui.webview_root.return_value = object()
+        w.ui._value.side_effect = lambda n: next(val_seq, "Send a message")
+        with mock.patch.object(mod, "read_state", return_value=fake_state), \
+             mock.patch.object(mod, "last_assistant_text", return_value="tail"), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            ok = w._send_message()
+        self.assertTrue(ok)
+        w.ui.click.assert_called_once_with(send_node, lock_focus=True)
+        self.assertEqual(w.goal_sends, 1)
+
+        # Case 2: Both Enter & Send click leave draft unsent -> no false Message sent, retries cleanly.
+        w.pending_send = False
+        w.pending_since = None
+        w.goal_sends = 0
+        w.focus_retry_at = 0.0
+        w.ui = mock.Mock()
+        w.ui.snapshot.return_value = object()
+        w.ui.webview_root.return_value = object()
+        w.ui._value.return_value = "still unsent draft"
+        with mock.patch.object(mod, "read_state", return_value=fake_state), \
+             mock.patch.object(mod, "last_assistant_text", return_value="tail"), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            ok2 = w._send_message()
+        self.assertFalse(ok2)
+        self.assertEqual(w.goal_sends, 0)
+        self.assertFalse(w.pending_send)
+        self.assertGreater(w.focus_retry_at, time.monotonic())
+
+        # Case 3: Hitting focus deferral cap on unlimited ChatGPT backs off 60s instead of stopping.
+        w.focus_deferrals = 2
+        w.focus_retry_at = 0.0
+        stopped = []
+        w._stop_watching = lambda: stopped.append(True)
+        w.ui.send.side_effect = mod.BeforeWriteDeferred("Composer focus not verified")
+        with mock.patch.object(mod, "read_state", return_value=fake_state), \
+             mock.patch.object(mod, "last_assistant_text", return_value="tail"):
+            ok3 = w._send_message()
+        self.assertFalse(ok3)
+        self.assertEqual(stopped, [])
+        self.assertEqual(w.focus_deferrals, 0)
+        self.assertGreater(w.focus_retry_at, time.monotonic() + 30)
+
+    def test_host_lost_triggers_dots_relaunch_and_reattach(self):
+        import queue as _q
+        import dots_and_night as dn
+        lane = mock.Mock()
+        lane.expected_active = True
+        lane.user_stopped = False
+        lane.selected_hwnd = 999999
+        lane.last_action = None
+        lane.repair_scheduled_at = 0.0
+        lane._launch_attempted_at = 0.0
+        lane.worker = mock.Mock()
+        lane.worker.IDLE = "IDLE"
+        lane.worker.state = "IDLE"
+        lane.worker.out = _q.Queue()
+        lane.worker.out.put(("status", {"action": "host_lost", "limit": "Host window closed"}))
+        lane.worker.out.put(("status", {"action": "stopped"}))
+
+        panel = dn.DotsPanel.__new__(dn.DotsPanel)
+        panel.mod = mod
+        panel.chat_windows = []
+        panel.lane_widgets = [{"lane": lane, "status_var": mock.Mock()}]
+        panel.app = mock.Mock()
+
+        # Pass 1: schedules repair in 8s and preserves last_action == "host_lost"
+        panel.poll(night_mode=True)
+        self.assertEqual(lane.last_action, "host_lost")
+        self.assertGreater(lane.repair_scheduled_at, 0.0)
+
+        # Pass 2: no live ChatGPT window -> relaunches ChatGPT app
+        lane.repair_scheduled_at = time.monotonic() - 1.0
+        with mock.patch.object(panel, "refresh_windows", side_effect=lambda: setattr(panel, "chat_windows", [])), \
+             mock.patch.object(mod, "launch_chatgpt_or_dots_app", return_value=(True, "ok")) as launch_mock:
+            panel.poll(night_mode=True)
+        launch_mock.assert_called_once()
+        self.assertGreater(lane.repair_scheduled_at, time.monotonic())
+
+        # Pass 3: live ChatGPT window appears -> reattaches and calls start_watching
+        lane.repair_scheduled_at = time.monotonic() - 1.0
+        new_wins = [(888001, "ChatGPT / Dots — ChatGPT", (0, 0, 1200, 800))]
+        with mock.patch.object(panel, "refresh_windows", side_effect=lambda: setattr(panel, "chat_windows", new_wins)), \
+             mock.patch.object(mod, "claimed", return_value=False):
+            panel.poll(night_mode=True)
+        self.assertEqual(lane.selected_hwnd, 888001)
+        lane.start_watching.assert_called_once_with(888001)
+
 
 if __name__ == "__main__":
     unittest.main()
