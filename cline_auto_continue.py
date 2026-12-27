@@ -1261,6 +1261,7 @@ CHATGPT_RETRY_NAMES = {"retry", "try again", "regenerate", "regenerate response"
 CHATGPT_RESUME_NAMES = {"continue generating", "continue response", "continue", "resume", "resume task", "keep going"}
 CHATGPT_STOP_NAMES = {"stop", "stop generating", "stop streaming", "stop response", "stop thinking", "cancel", "pause", "interrupt"}
 CHATGPT_SEND_NAMES = {"send prompt", "send message", "send"}
+CHATGPT_POPUP_DISMISS_NAMES = {"got it", "not now", "maybe later", "dismiss", "skip for now"}
 CHATGPT_NEW_CHAT_NAMES = ("New chat", "New thread", "New Dot chat", "New task", "New session", "New")
 CHATGPT_ANCHOR_PREFIXES = ("copy assistant message", "copy response", "good response", "bad response", "read aloud")
 CHATGPT_PLACEHOLDER_VALUES = {
@@ -2005,19 +2006,20 @@ class ClineUI:
                     if cur:
                         chunks.append(cur)
                 for ci, chunk in enumerate(chunks):
-                    if ci > 0:
-                        self._check_send_allowed()
+                    self._check_send_allowed()
+                    cur_ed = self._focused_editor(prompt)
+                    if cur_ed is None or user32.GetForegroundWindow() != self.worker.hwnd:
+                        self.worker._focus_window(self.worker.hwnd)
+                        try:
+                            prompt.control.SetFocus()
+                        except Exception:
+                            pass
+                        time.sleep(0.12)
                         cur_ed = self._focused_editor(prompt)
                         if cur_ed is None or user32.GetForegroundWindow() != self.worker.hwnd:
-                            self.worker._focus_window(self.worker.hwnd)
-                            try:
-                                prompt.control.SetFocus()
-                            except Exception:
-                                pass
-                            time.sleep(0.12)
-                            cur_ed = self._focused_editor(prompt)
-                            if cur_ed is None or user32.GetForegroundWindow() != self.worker.hwnd:
-                                raise RuntimeError("Composer focus interrupted mid-paste; inspect draft")
+                            if ci == 0:
+                                raise BeforeWriteDeferred("Popup stole focus before paste; deferring cleanly")
+                            raise RuntimeError("Composer focus interrupted mid-paste; inspect draft")
                     if not set_clipboard_text(chunk):
                         raise BeforeWriteDeferred("Could not paste the message")
                     self.worker.guard.mark_own_input()
@@ -3422,7 +3424,7 @@ class MonitorWorker(threading.Thread):
                 root = None
                 if (host_kind_early == "chatgpt" and self.cfg.get("restore_minimized_when_idle")
                         and not self.guard.user_busy()
-                        and now_cov - getattr(self, "_last_cover_recover_at", 0.0) >= 45.0):
+                        and now_cov - getattr(self, "_last_cover_recover_at", 0.0) >= 20.0):
                     self._last_cover_recover_at = now_cov
                     try:
                         import uiautomation as auto
@@ -3455,6 +3457,17 @@ class MonitorWorker(threading.Thread):
         pct_limit = int(self.cfg.get("handover_context_pct", 0) or 0)
         if pct_limit > 0 and state.context_pct is not None and state.context_pct >= pct_limit and not state.context_phrase:
             state.context_phrase = f"Context window {state.context_pct}% used (>= {pct_limit}%)"
+        if (host_kind == "chatgpt" and state.prompt is None and not state.busy
+                and state.approve is None and state.resume is None and state.retry is None
+                and not self.cfg.get("dry_run") and not self.guard.user_busy()):
+            dismiss_btn = button_by_names([n for n in doc.walk()], CHATGPT_POPUP_DISMISS_NAMES)
+            if dismiss_btn is not None:
+                try:
+                    self.ui.click(dismiss_btn, lock_focus=True)
+                    self.log(f"Dismissed ChatGPT / Dots popup notice ({dismiss_btn.name}).")
+                    return
+                except Exception:
+                    pass
         action, target = decide_action(state, self.cfg)
         self._note_activity(state, tail)
         if not self._workspace_ok(state):

@@ -299,6 +299,7 @@ class DotsLane:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
             os.replace(tmp, self.config_path)
+            self._last_file_mtime = self._read_mtime()
             return True
         except OSError:
             return False
@@ -322,6 +323,36 @@ class DotsLane:
         self.user_stopped = True
         self.expected_active = False
         self.repair_scheduled_at = 0.0
+        self._last_file_mtime = self._read_mtime()
+
+    def _read_mtime(self):
+        try:
+            return os.stat(self.config_path).st_mtime
+        except OSError:
+            return 0.0
+
+    def reload_if_changed(self):
+        mtime = self._read_mtime()
+        if mtime <= 0.0 or mtime == getattr(self, "_last_file_mtime", 0.0):
+            return False
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            return False
+        self._last_file_mtime = mtime
+        if not isinstance(raw, dict):
+            return False
+        self._extra_meta = {k: v for k, v in raw.items() if k not in self.mod.DEFAULT_CONFIG}
+        new_cfg, _ = _normalize_dots_slot_cfg(raw, self.mod.DEFAULT_CONFIG, self.slot_idx)
+        changed = any(
+            new_cfg.get(k) != self.cfg.get(k)
+            for k in ("idle_quiet_s", "goal", "message", "scan_interval_s", "goal_max_sends", "stop_on_limit")
+        )
+        self.cfg.update(new_cfg)
+        if changed:
+            self.worker.command("config", dict(self.cfg))
+        return changed
         if self.worker.state != self.worker.IDLE:
             self.worker.command("stop")
 
@@ -414,6 +445,21 @@ class DotsPanel:
         self.dot_msg_box.insert("1.0", lane.cfg.get("message", ""))
         self.dot_msg_box.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
+        self._syncing_ui = False
+        self._autosave_after_id = None
+        def _schedule_ui_save(*_a):
+            if self._syncing_ui:
+                return
+            if self._autosave_after_id is not None:
+                try:
+                    self.app.after_cancel(self._autosave_after_id)
+                except Exception:
+                    pass
+            self._autosave_after_id = self.app.after(600, lambda: self._save_ui(lane, idle_var, silent=True))
+        idle_var.trace_add("write", _schedule_ui_save)
+        self.dot_goal_var.trace_add("write", _schedule_ui_save)
+        self.dot_msg_box.bind("<KeyRelease>", _schedule_ui_save)
+
         self.lane_widgets.append({
             "lane": lane,
             "win_var": win_var,
@@ -422,12 +468,16 @@ class DotsPanel:
             "status_var": status_var,
         })
 
-    def _save_ui(self, lane, idle_var):
+    def _save_ui(self, lane, idle_var, silent=False):
+        self._autosave_after_id = None
         try:
             idle_s = max(60, min(7200, int(str(idle_var.get() or DOTS_DEFAULT_IDLE_S).strip())))
         except ValueError:
+            if silent:
+                return
             idle_s = DOTS_DEFAULT_IDLE_S
-        idle_var.set(str(idle_s))
+        if not silent:
+            idle_var.set(str(idle_s))
         lane.cfg["idle_quiet_s"] = idle_s
         lane.cfg["goal"] = self.dot_goal_var.get().strip()
         msg = self.dot_msg_box.get("1.0", "end").strip()
@@ -435,7 +485,8 @@ class DotsPanel:
             lane.cfg["message"] = msg
         lane.save()
         lane.worker.command("config", dict(lane.cfg))
-        self.master_status_var.set(f"Saved Dot config (idle {idle_s}s / {idle_s // 60} min).")
+        if not silent:
+            self.master_status_var.set(f"Saved Dot config (idle {idle_s}s / {idle_s // 60} min).")
 
     def set_all_idle(self, seconds=DOTS_DEFAULT_IDLE_S):
         sec = max(60, min(7200, int(seconds)))
@@ -513,6 +564,23 @@ class DotsPanel:
         now = time.monotonic()
         for item in self.lane_widgets:
             lane = item["lane"]
+            if hasattr(lane, "reload_if_changed") and lane.reload_if_changed():
+                self._syncing_ui = True
+                try:
+                    if "idle_var" in item:
+                        item["idle_var"].set(str(lane.cfg.get("idle_quiet_s", DOTS_DEFAULT_IDLE_S)))
+                    if hasattr(self, "dot_goal_var"):
+                        self.dot_goal_var.set(lane.cfg.get("goal", ""))
+                    if hasattr(self, "dot_msg_box"):
+                        cur = self.dot_msg_box.get("1.0", "end").strip()
+                        nxt = str(lane.cfg.get("message", "") or "").strip()
+                        if nxt and nxt != cur:
+                            self.dot_msg_box.delete("1.0", "end")
+                            self.dot_msg_box.insert("1.0", nxt)
+                except Exception:
+                    pass
+                finally:
+                    self._syncing_ui = False
             while True:
                 try:
                     kind, data = lane.worker.out.get_nowait()

@@ -842,6 +842,62 @@ class TestChatGPTAndDots(unittest.TestCase):
             with self.assertRaises(mod.BeforeWriteDeferred):
                 ui._complete_send(prompt, "Hello Dot", reuse_self_draft=True)
 
+    def test_popup_before_first_paste_defers_and_dots_hot_reload_tracks_user_prompt_edits(self):
+        import json
+        import queue as _q
+        import tempfile
+        import dots_and_night as dn
+
+        # 1. Popup stealing focus before chunk 0 defers safely without pasting into Chrome.
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "dry_run": False})
+        w.hwnd = 2294004
+        w.claim = object()
+        w.cmds = _q.Queue()
+        w._stop_event = mock.MagicMock()
+        w._stop_event.is_set.return_value = False
+        w.state = w.MONITORING
+        w.run_deadline = None
+        w.guard = mod.InputGuard(10)
+        w.log = lambda *a, **k: None
+        w._host_kind = lambda hwnd=None: "chatgpt"
+        w._focus_window = mock.Mock()
+        ui = mod.ClineUI(w)
+        ctrl = mock.MagicMock()
+        ctrl.GetRuntimeId.return_value = (1, 2, 3)
+        prompt = mod.Node("Ask anything", "EditControl", (700, 900, 1400, 960), control=ctrl)
+        seq = iter([ctrl, ctrl, None, None])
+        with mock.patch.object(ui, "_focused_editor", side_effect=lambda p: next(seq, None)), \
+             mock.patch.object(ui, "_value", return_value="Ask anything"), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            with self.assertRaises(mod.BeforeWriteDeferred):
+                ui._complete_send(prompt, "New message", reuse_self_draft=False)
+
+        # 2. DotsLane hot-reloads user changes to config file on disk cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = os.path.join(td, "chatgpt_dots_config.json")
+            with open(cfg_p, "w", encoding="utf-8") as f:
+                json.dump({"host_mode": "chatgpt", "idle_quiet_s": 600, "goal": "G1", "message": "M1"}, f)
+            lane = dn.DotsLane.__new__(dn.DotsLane)
+            lane.slot_idx = 0
+            lane.slot_id = 1
+            lane.config_path = cfg_p
+            lane.mod = mod
+            lane._extra_meta = {}
+            lane.cfg = dict(mod.DEFAULT_CONFIG)
+            lane.cfg.update({"host_mode": "chatgpt", "idle_quiet_s": 600, "goal": "G1", "message": "M1"})
+            lane.worker = mock.Mock()
+            lane._last_file_mtime = lane._read_mtime() - 5.0
+            with open(cfg_p, "w", encoding="utf-8") as f:
+                json.dump({"host_mode": "chatgpt", "idle_quiet_s": 900, "goal": "G2", "message": "M2"}, f)
+            changed = lane.reload_if_changed()
+            self.assertTrue(changed)
+            self.assertEqual(lane.cfg["idle_quiet_s"], 900)
+            self.assertEqual(lane.cfg["goal"], "G2")
+            self.assertEqual(lane.cfg["message"], "M2")
+            lane.worker.command.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
