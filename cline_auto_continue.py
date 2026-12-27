@@ -550,7 +550,7 @@ def launch_chatgpt_or_dots_app(spawner=None):
     """Launch ChatGPT / Dots Desktop app (fallback https://chatgpt.com)."""
     if spawner is not None:
         return spawner("chatgpt", CHATGPT_APP_AUMID, "https://chatgpt.com")
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     try:
         subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{CHATGPT_APP_AUMID}"], creationflags=flags, close_fds=True)
         return True, "Launched ChatGPT / Dots desktop app"
@@ -1280,7 +1280,13 @@ def is_composer_empty(val, host_kind="cline"):
     if val == "":
         return True
     if host_kind == "chatgpt" and isinstance(val, str):
-        return val.strip().casefold() in CHATGPT_PLACEHOLDER_VALUES
+        s = val.strip()
+        if not s:
+            return True
+        if s.casefold() in CHATGPT_PLACEHOLDER_VALUES:
+            return True
+        if len(s) <= 64 and "\n" not in s and CHATGPT_PROMPT_PLACEHOLDERS.match(s):
+            return True
     return False
 
 
@@ -2759,17 +2765,20 @@ class MonitorWorker(threading.Thread):
                         best_script = os.path.join(ws, "scripts", "harvest-best-jobs.ts")
                         if os.path.isfile(tsx_cli) and os.path.isfile(best_script):
                             try:
-                                subprocess.run(["node", tsx_cli, best_script, "--with-hiringcafe-cdp", "--apply-db"], cwd=ws, timeout=55, creationflags=no_win, capture_output=True)
+                                subprocess.run(["node", tsx_cli, best_script, "--with-hiringcafe-cdp", "--apply-db"], cwd=ws, timeout=90, creationflags=no_win, capture_output=True)
                                 self.log("Supervisor ran harvest-best-jobs (--with-hiringcafe-cdp --apply-db).")
                             except Exception:
                                 pass
                         harvest_script = os.path.join(ws, "scripts", "harvest-100-hourly-jobs.ts")
                         if os.path.isfile(tsx_cli) and os.path.isfile(harvest_script):
                             h_env = dict(os.environ)
-                            h_env["HARVEST_MAX_BOARDS"] = "300"
+                            h_env["HARVEST_MAX_BOARDS"] = "500"
+                            h_env["HARVEST_MAX_WAVES"] = "1"
                             h_env["HARVEST_SKIP_WORKDAY"] = "1"
-                            subprocess.run(["node", tsx_cli, harvest_script], cwd=ws, env=h_env, timeout=75, creationflags=no_win, capture_output=True)
-                            self.log("Supervisor replenished fast-ATS Quant/Tier-1 queue (pool was < 12).")
+                            h_env["HARVEST_SKIP_BEST_EXT"] = "1"
+                            h_env["HARVEST_SKIP_JOBSPY"] = "1"
+                            subprocess.run(["node", tsx_cli, harvest_script], cwd=ws, env=h_env, timeout=120, creationflags=no_win, capture_output=True)
+                            self.log("Supervisor replenished fast-ATS queue from companies.json (pool was < 12).")
                 except Exception:
                     pass
         if not force_cleanup and (now - getattr(self, "_last_outreach_at", 0.0)) >= 7200.0:
@@ -3736,24 +3745,36 @@ class MonitorWorker(threading.Thread):
                     time.sleep(0.25)
                 if not cleared:
                     send_btn = getattr(state, "send", None)
-                    if send_btn is None:
-                        try:
-                            fresh_doc = self.ui.webview_root(self.ui.snapshot(), host_kind=host_kind)
-                            if fresh_doc is not None:
-                                send_btn = getattr(read_state(fresh_doc, host_kind=host_kind), "send", None)
-                        except Exception:
-                            send_btn = None
-                    if send_btn is not None:
+                    try:
+                        fresh_doc = self.ui.webview_root(self.ui.snapshot())
+                        if fresh_doc is not None:
+                            fresh_state = read_state(fresh_doc, host_kind=host_kind)
+                            if fresh_state.busy or fresh_state.prompt is None:
+                                cleared = True
+                            elif getattr(fresh_state, "send", None) is not None:
+                                send_btn = fresh_state.send
+                    except Exception:
+                        pass
+                    if not cleared and send_btn is not None:
                         try:
                             self.ui.click(send_btn, lock_focus=True)
                         except Exception:
                             pass
                         for _ in range(6):
-                            cur_v = self.ui._value(state.prompt)
-                            if cur_v is None or is_composer_empty(cur_v, host_kind=host_kind):
+                            try:
+                                fresh_doc2 = self.ui.webview_root(self.ui.snapshot())
+                                fresh_st2 = read_state(fresh_doc2, host_kind=host_kind) if fresh_doc2 is not None else None
+                            except Exception:
+                                fresh_st2 = None
+                            cur_v = self.ui._value(fresh_st2.prompt) if (fresh_st2 and fresh_st2.prompt is not None) else self.ui._value(state.prompt)
+                            if (fresh_st2 and fresh_st2.busy) or cur_v is None or is_composer_empty(cur_v, host_kind=host_kind):
                                 cleared = True
                                 break
                             time.sleep(0.25)
+                    elif not cleared and send_btn is None:
+                        cur_v = self.ui._value(state.prompt)
+                        if cur_v is None or is_composer_empty(cur_v, host_kind=host_kind):
+                            cleared = True
                 if not cleared:
                     raise BeforeWriteDeferred("Composer still holds unsent draft after Enter/Send; retrying cleanly")
             self.focus_deferrals = 0
@@ -4809,6 +4830,7 @@ def main():
         import dots_and_night as dn
         night_restore = dn.read_night_state(dn.night_state_path(BASE_DIR))
         cfg["night_mode"] = True
+        save_config(cfg, CONFIG_PATH)
         cfg["_cli_tab"] = night_restore.get("active_tab") or cfg.get("_cli_tab")
         cfg["_cli_autostart"] = bool(night_restore.get("active_cline"))
         if night_restore.get("active_cline_hwnd"):

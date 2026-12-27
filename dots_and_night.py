@@ -533,9 +533,15 @@ class DotsPanel:
             if night_mode and lane.expected_active and not lane.user_stopped and lane.worker.state == lane.worker.IDLE:
                 if lane.last_action not in ("goal_done", "send_uncertain", "limit_stopped"):
                     if lane.repair_scheduled_at <= 0.0:
-                        lane.repair_scheduled_at = now + 8.0
-                        item["status_var"].set("NIGHT-REPAIR — restarting in 8s...")
-                        self.app._append_log("[NIGHT-REPAIR] Dot watcher stopped unexpectedly; restarting in 8s.", "warn")
+                        delay_s = 4.0 if lane.last_action == "host_lost" else 8.0
+                        lane.repair_scheduled_at = now + delay_s
+                        msg = f"[NIGHT-REPAIR] Dot watcher stopped unexpectedly ({lane.last_action}); restarting in {int(delay_s)}s."
+                        item["status_var"].set(f"NIGHT-REPAIR — restarting in {int(delay_s)}s...")
+                        self.app._append_log(msg, "warn")
+                        try:
+                            lane.worker.log(msg, "warn")
+                        except Exception:
+                            pass
                     elif now >= lane.repair_scheduled_at:
                         lane.repair_scheduled_at = 0.0
                         if lane.last_action == "host_lost":
@@ -548,21 +554,36 @@ class DotsPanel:
                                     target_h = assigned[0][0]
                             if target_h is None:
                                 last_launch = getattr(lane, "_launch_attempted_at", 0.0)
-                                if now - last_launch >= 45.0:
+                                if now - last_launch >= 25.0:
                                     lane._launch_attempted_at = now
-                                    self.mod.launch_chatgpt_or_dots_app()
-                                    self.app._append_log("[NIGHT-REPAIR] ChatGPT/Dot window closed; relaunching app and retrying in 12s.", "warn")
-                                lane.repair_scheduled_at = now + 12.0
+                                    ok_l, l_msg = self.mod.launch_chatgpt_or_dots_app()
+                                    msg = f"[NIGHT-REPAIR] ChatGPT/Dot window closed; relaunch attempt ({ok_l}: {l_msg}), retrying in 5s."
+                                    self.app._append_log(msg, "warn")
+                                    try:
+                                        lane.worker.log(msg, "warn")
+                                    except Exception:
+                                        pass
+                                lane.repair_scheduled_at = now + 5.0
                                 item["status_var"].set("NIGHT-REPAIR — waiting for ChatGPT/Dot window...")
                             else:
                                 lane._launch_attempted_at = 0.0
                                 lane.selected_hwnd = target_h
                                 lane.last_action = "restarting"
                                 lane.start_watching(target_h)
-                                self.app._append_log(f"[NIGHT-REPAIR] Reattached Dot watcher (hwnd={target_h}).")
+                                msg = f"[NIGHT-REPAIR] Reattached Dot watcher (hwnd={target_h})."
+                                self.app._append_log(msg)
+                                try:
+                                    lane.worker.log(msg)
+                                except Exception:
+                                    pass
                         elif lane.selected_hwnd:
                             lane.start_watching(lane.selected_hwnd)
-                            self.app._append_log(f"[NIGHT-REPAIR] Restarted Dot watcher (hwnd={lane.selected_hwnd}).")
+                            msg = f"[NIGHT-REPAIR] Restarted Dot watcher (hwnd={lane.selected_hwnd})."
+                            self.app._append_log(msg)
+                            try:
+                                lane.worker.log(msg)
+                            except Exception:
+                                pass
 
     def active_lane_ids(self):
         return [ln.slot_id for ln in self.lanes if ln.expected_active or ln.worker.state != ln.worker.IDLE]

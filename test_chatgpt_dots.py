@@ -736,10 +736,70 @@ class TestChatGPTAndDots(unittest.TestCase):
             fake_proc.wait.return_value = 0
             fake_proc.stdout = io.StringIO('{"type":"text","text":"Quoted marker:\\nGOAL REACHED"}\n')
             fake_proc.stderr = io.StringIO("")
-            with mock.patch("subprocess.Popen", return_value=fake_proc):
-                w._run_headless_process("cline-cli.exe", td, "prompt", "no_host_window")
-            self.assertEqual(stopped, [])
-            self.assertFalse(w.goal_acknowledged)
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            w._run_headless_process("cline-cli.exe", td, "prompt", "no_host_window")
+        self.assertEqual(stopped, [])
+        self.assertFalse(w.goal_acknowledged)
+
+    def test_is_composer_empty_handles_dot_and_codex_placeholders(self):
+        self.assertTrue(mod.is_composer_empty("Ask your Dot anything", host_kind="chatgpt"))
+        self.assertTrue(mod.is_composer_empty("Work with Codex...", host_kind="chatgpt"))
+        self.assertTrue(mod.is_composer_empty("   \n  ", host_kind="chatgpt"))
+        self.assertFalse(mod.is_composer_empty("Execute wave 46", host_kind="chatgpt"))
+
+    def test_send_message_accepts_busy_fresh_state_without_double_send(self):
+        import queue as _q
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "idle_quiet_s": 1200, "dry_run": False, "network_probe_on_send": False})
+        w.hwnd = 2294004
+        w.claim = object()
+        w.cmds = _q.Queue()
+        w._stop_event = mock.MagicMock()
+        w._stop_event.is_set.return_value = False
+        w.state = w.MONITORING
+        w.guard = mod.InputGuard(10)
+        w.free_ram_mib = 2000
+        w.low_ram = False
+        w.ram_wait_logged = False
+        w.focus_deferrals = 0
+        w.focus_retry_at = 0.0
+        w.manual_send_pending = False
+        w.next_scan = 0.0
+        w.goal_sends = 0
+        w.chat_sends = 0
+        w.goal_sent = False
+        w.pending_send = False
+        w.pending_since = None
+        w.pending_tail = ""
+        w.goal_acknowledged = False
+        w.idle_since = time.monotonic() - 1250
+        w.retry_count = 0
+        w.network_retry_count = 0
+        w._last_cleanup_at = time.monotonic()
+        w.log = lambda *a, **k: None
+        w._emits = []
+        w.emit = lambda k, d=None: w._emits.append((k, d))
+        w._host_kind = lambda hwnd=None: "chatgpt"
+        w._workspace_ok = lambda st: True
+        w._collect_supervisor_guidance = lambda tail: ("", False)
+
+        prompt_node = mod.Node("Message", "EditControl", (714, 1009, 1487, 1054), control=object())
+        send_node = mod.Node("Send", "ButtonControl", (1538, 1014, 1573, 1049), control=object())
+        idle_state = mod.WebviewState(prompt=prompt_node, send=send_node, busy=False)
+        busy_state = mod.WebviewState(prompt=prompt_node, send=None, busy=True)
+        states = iter([idle_state, busy_state])
+        w.ui = mock.Mock()
+        w.ui.snapshot.return_value = object()
+        w.ui.webview_root.return_value = object()
+        w.ui._value.return_value = "EXECUTE"
+        with mock.patch.object(mod, "read_state", side_effect=lambda *a, **k: next(states, busy_state)), \
+             mock.patch.object(mod, "last_assistant_text", return_value="tail"), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            ok = w._send_message()
+        self.assertTrue(ok)
+        w.ui.click.assert_not_called()
+        self.assertEqual(w.goal_sends, 1)
 
 
 if __name__ == "__main__":
