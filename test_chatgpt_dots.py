@@ -801,6 +801,47 @@ class TestChatGPTAndDots(unittest.TestCase):
         w.ui.click.assert_not_called()
         self.assertEqual(w.goal_sends, 1)
 
+    def test_popup_steals_focus_before_enter_recovers_or_defers_without_send_uncertain(self):
+        import queue as _q
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "dry_run": False})
+        w.hwnd = 2294004
+        w.claim = object()
+        w.cmds = _q.Queue()
+        w._stop_event = mock.MagicMock()
+        w._stop_event.is_set.return_value = False
+        w.state = w.MONITORING
+        w.run_deadline = None
+        w.guard = mod.InputGuard(10)
+        w.log = lambda *a, **k: None
+        w._host_kind = lambda hwnd=None: "chatgpt"
+        w._focus_window = mock.Mock()
+        ui = mod.ClineUI(w)
+
+        ctrl = mock.MagicMock()
+        ctrl.GetRuntimeId.return_value = (1, 2, 3)
+        prompt = mod.Node("Ask anything", "EditControl", (700, 900, 1400, 960), control=ctrl)
+
+        # Case 1: Chrome popup stole focus after paste, then focus recovery restores it and presses Enter cleanly.
+        focused_seq = iter([ctrl, ctrl, None, ctrl])
+        keys = []
+        with mock.patch.object(ui, "_focused_editor", side_effect=lambda p: next(focused_seq, ctrl)), \
+             mock.patch.object(ui, "_value", return_value="Hello Dot"), \
+             mock.patch("uiautomation.SendKeys", side_effect=lambda k, **kw: keys.append(k)), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            ui._complete_send(prompt, "Hello Dot", reuse_self_draft=True)
+        self.assertEqual(keys[-1], "{Enter}")
+        w._focus_window.assert_called()
+
+        # Case 2: Persistent popup keeps focus blocked -> raises BeforeWriteDeferred (clean retry, NOT RuntimeError/send_uncertain).
+        focused_seq2 = iter([ctrl, ctrl, None, None, None])
+        with mock.patch.object(ui, "_focused_editor", side_effect=lambda p: next(focused_seq2, None)), \
+             mock.patch.object(ui, "_value", return_value="Hello Dot"), \
+             mock.patch.object(mod.time, "sleep", return_value=None):
+            with self.assertRaises(mod.BeforeWriteDeferred):
+                ui._complete_send(prompt, "Hello Dot", reuse_self_draft=True)
+
 
 if __name__ == "__main__":
     unittest.main()

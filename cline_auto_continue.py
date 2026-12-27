@@ -1887,9 +1887,19 @@ class ClineUI:
         host_kind = self.worker._host_kind()
         cur_prompt_val = self._value(prompt)
         reuse_self_draft = False
+        replace_own_partial = False
         if cur_prompt_val is None or not is_composer_empty(cur_prompt_val, host_kind=host_kind):
             if cur_prompt_val is not None and _drafts_match(cur_prompt_val, text):
                 reuse_self_draft = True
+            elif host_kind == "chatgpt" and cur_prompt_val is not None:
+                norm_cur = _norm_draft(cur_prompt_val)
+                norm_txt = _norm_draft(text)
+                raw_msg = _norm_draft(self.worker.cfg.get("message", ""))
+                own_prefixes = [p[:48] for p in (norm_txt, raw_msg, "Work toward this goal:") if len(p) >= 16]
+                if norm_cur and any(norm_cur.startswith(pfx) for pfx in own_prefixes):
+                    replace_own_partial = True
+                else:
+                    raise UserBusyDeferred("Composer has an existing draft")
             else:
                 raise UserBusyDeferred("Composer has an existing draft")
         with _FocusCoordinator():
@@ -1912,9 +1922,9 @@ class ClineUI:
                 raise
             except RuntimeError as exc:
                 raise BeforeWriteDeferred(str(exc)) from exc
-            return self._complete_send(prompt, text, reuse_self_draft)
+            return self._complete_send(prompt, text, reuse_self_draft, replace_own_partial=replace_own_partial)
 
-    def _complete_send(self, prompt, text, reuse_self_draft):
+    def _complete_send(self, prompt, text, reuse_self_draft, replace_own_partial=False):
         import uiautomation as auto
         # WebView2 can focus a child EditControl rather than its ComboBox wrapper.
         # Poll briefly, then try UIA SetFocus once; never send to an unrelated element.
@@ -1976,6 +1986,10 @@ class ClineUI:
                     except Exception as exc:
                         raise RuntimeError("Text write outcome uncertain; inspect the draft") from exc
             if not wrote_value:
+                if replace_own_partial:
+                    self.worker.guard.mark_own_input()
+                    auto.SendKeys("{Ctrl}a{BackSpace}", interval=0.01, waitTime=0.1)
+                    time.sleep(0.15)
                 chunks = [text]
                 if host_kind == "chatgpt" and len(text) > 900:
                     chunks = []
@@ -1991,15 +2005,28 @@ class ClineUI:
                     if cur:
                         chunks.append(cur)
                 for ci, chunk in enumerate(chunks):
+                    if ci > 0:
+                        self._check_send_allowed()
+                        cur_ed = self._focused_editor(prompt)
+                        if cur_ed is None or user32.GetForegroundWindow() != self.worker.hwnd:
+                            self.worker._focus_window(self.worker.hwnd)
+                            try:
+                                prompt.control.SetFocus()
+                            except Exception:
+                                pass
+                            time.sleep(0.12)
+                            cur_ed = self._focused_editor(prompt)
+                            if cur_ed is None or user32.GetForegroundWindow() != self.worker.hwnd:
+                                raise RuntimeError("Composer focus interrupted mid-paste; inspect draft")
                     if not set_clipboard_text(chunk):
                         raise BeforeWriteDeferred("Could not paste the message")
                     self.worker.guard.mark_own_input()
                     auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.12)
                     if ci + 1 < len(chunks):
-                        time.sleep(0.06)
+                        time.sleep(0.22)
         matched = False
-        # Electron/ProseMirror UIA ValuePattern can lag 0.8-2.0s committing ~2KB pastes with URL pills.
-        for _ in range(25):
+        # Electron/ProseMirror UIA ValuePattern can lag 0.8-3.0s committing ~2.5KB pastes with URL pills.
+        for _ in range(40):
             if _drafts_match(self._value(field), text) or _drafts_match(self._value(prompt), text):
                 matched = True
                 break
@@ -2010,9 +2037,27 @@ class ClineUI:
             time.sleep(0.15)
         w = self.worker
         current = self._focused_editor(prompt)
+        if current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId()):
+            for _ in range(2):
+                if w._stop_event.is_set() or not w.cmds.empty() or not w.claim:
+                    break
+                w._focus_window(w.hwnd)
+                try:
+                    prompt.control.SetFocus()
+                except Exception:
+                    pass
+                time.sleep(0.15)
+                current = self._focused_editor(prompt)
+                if current is not None and tuple(current.GetRuntimeId()) == tuple(editor.GetRuntimeId()):
+                    break
         if (w._stop_event.is_set() or not w.cmds.empty() or not w.claim or
-                (w.run_deadline is not None and time.monotonic() >= w.run_deadline) or
-                current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId())):
+                (w.run_deadline is not None and time.monotonic() >= w.run_deadline)):
+            raise RuntimeError("Composer focus or ownership changed; draft left unsent")
+        if current is None or tuple(current.GetRuntimeId()) != tuple(editor.GetRuntimeId()):
+            if host_kind == "chatgpt":
+                # Full verified prompt is already in composer; defer cleanly instead of wedging send_uncertain
+                # so the next cycle reuses it via reuse_self_draft=True once the popup clears.
+                raise BeforeWriteDeferred("Popup stole focus before Enter; full draft preserved for clean retry")
             raise RuntimeError("Composer focus or ownership changed; draft left unsent")
         w.guard.mark_own_input()
         auto.SendKeys("{Enter}", waitTime=0.2)
@@ -2034,7 +2079,7 @@ def state_texts(node):
 
 
 def _norm_draft(text):
-    return re.sub(r"\r\n?|\r", "\n", (text or "")).replace("\u00a0", " ").strip()
+    return re.sub(r"\r\n?|\r", "\n", (text or "")).replace("\u00a0", " ").replace("\u200b", "").replace("\ufeff", "").strip()
 
 
 def _strip_prosemirror_md(text):
