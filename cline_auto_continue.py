@@ -2765,7 +2765,7 @@ class MonitorWorker(threading.Thread):
                         best_script = os.path.join(ws, "scripts", "harvest-best-jobs.ts")
                         if os.path.isfile(tsx_cli) and os.path.isfile(best_script):
                             try:
-                                subprocess.run(["node", tsx_cli, best_script, "--with-hiringcafe-cdp", "--apply-db"], cwd=ws, timeout=90, creationflags=no_win, capture_output=True)
+                                subprocess.run(["node", tsx_cli, best_script, "--with-hiringcafe-cdp", "--apply-db"], cwd=ws, timeout=130, creationflags=no_win, capture_output=True)
                                 self.log("Supervisor ran harvest-best-jobs (--with-hiringcafe-cdp --apply-db).")
                             except Exception:
                                 pass
