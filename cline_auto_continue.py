@@ -567,7 +567,7 @@ def _default_ps_process_lister():
         "powershell.exe", "-NoProfile", "-Command",
         "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, creationflags=no_win)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=no_win)
     if proc.returncode != 0 or not proc.stdout.strip():
         return []
     data = json.loads(proc.stdout)
@@ -576,7 +576,7 @@ def _default_ps_process_lister():
 
 def _default_pid_killer(pid):
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    proc = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True, text=True, timeout=8, creationflags=no_win)
+    proc = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8, creationflags=no_win)
     return proc.returncode == 0
 
 
@@ -711,7 +711,7 @@ def _window_process_cmdline(hwnd):
         p = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
              f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid_val}').CommandLine"],
-            timeout=4, capture_output=True, text=True, creationflags=no_win,
+            timeout=4, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=no_win,
         )
         cmd = (p.stdout or "").strip()
         if cmd:
@@ -1921,7 +1921,11 @@ class ClineUI:
                     self.click(prompt, lock_focus=False)
             except BeforeWriteDeferred:
                 raise
+            except UserBusyDeferred:
+                raise
             except RuntimeError as exc:
+                if "using the mouse" in str(exc).casefold() or self.worker.guard.user_busy():
+                    raise UserBusyDeferred(str(exc)) from exc
                 raise BeforeWriteDeferred(str(exc)) from exc
             return self._complete_send(prompt, text, reuse_self_draft, replace_own_partial=replace_own_partial)
 
@@ -2804,7 +2808,7 @@ class MonitorWorker(threading.Thread):
             if os.path.isfile(batch_script):
                 try:
                     subprocess.run(["node", batch_script, "--unpark-fixable", "--unpark-sr", "--unpark-otp"], cwd=ws, timeout=20, creationflags=no_win, capture_output=True)
-                    p = subprocess.run(["node", batch_script, "--list", "--limit", "15", "--include-remote"], cwd=ws, timeout=10, creationflags=no_win, capture_output=True, text=True)
+                    p = subprocess.run(["node", batch_script, "--list", "--limit", "15", "--include-remote"], cwd=ws, timeout=10, creationflags=no_win, capture_output=True, text=True, encoding="utf-8", errors="replace")
                     m_cnt = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", p.stdout or "")
                     if m_cnt and int(m_cnt.group(1)) < 12 and (now - getattr(self, "_last_harvest_at", 0.0)) >= 1500.0:
                         self._last_harvest_at = now
@@ -2834,7 +2838,7 @@ class MonitorWorker(threading.Thread):
             outreach_script = os.path.join(ws, "scripts", "send-outreach-batch.ts")
             if os.path.isfile(tsx_cli) and os.path.isfile(outreach_script):
                 try:
-                    p_out = subprocess.run(["node", tsx_cli, outreach_script, "--send", "--limit", "3"], cwd=ws, timeout=60, creationflags=no_win, capture_output=True, text=True)
+                    p_out = subprocess.run(["node", tsx_cli, outreach_script, "--send", "--limit", "3"], cwd=ws, timeout=60, creationflags=no_win, capture_output=True, text=True, encoding="utf-8", errors="replace")
                     if p_out.returncode == 0 and re.search(r"\[SENT\]", p_out.stdout or "", re.I):
                         self.log("Supervisor sent bounded Quant/Tier-1 outreach follow-up batch (cap<=12/day).")
                 except Exception:
@@ -2876,7 +2880,7 @@ class MonitorWorker(threading.Thread):
             goal_script = os.path.join(ws, "scripts", "goal-status.mjs")
             if os.path.isfile(goal_script):
                 try:
-                    p = subprocess.run(["node", goal_script], cwd=ws, timeout=5, creationflags=no_win, capture_output=True, text=True)
+                    p = subprocess.run(["node", goal_script], cwd=ws, timeout=5, creationflags=no_win, capture_output=True, text=True, encoding="utf-8", errors="replace")
                     line = (p.stdout or "").strip().splitlines()[-1] if p.stdout else ""
                     if line:
                         notes.append(line)
@@ -2889,11 +2893,11 @@ class MonitorWorker(threading.Thread):
             batch_script = os.path.join(ws, "scratch", "cu-run-batch.mjs")
             if os.path.isfile(batch_script):
                 try:
-                    p_all = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote"], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
+                    p_all = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote"], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True, encoding="utf-8", errors="replace")
                     out_all = p_all.stdout or ""
                     m_all = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", out_all)
                     lane_ats = str(self.cfg.get("lane1_ats") or "ashby,greenhouse,teamtailor,recruitee").strip()
-                    p_lane = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote", "--ats", lane_ats], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True)
+                    p_lane = subprocess.run(["node", batch_script, "--list", "--limit", "5", "--include-remote", "--ats", lane_ats], cwd=ws, timeout=7, creationflags=no_win, capture_output=True, text=True, encoding="utf-8", errors="replace")
                     m_lane = re.search(r"ELIGIBLE FAST-ATS \((\d+)\)", p_lane.stdout or "")
                     all_cnt = int(m_all.group(1)) if m_all else None
                     lane_cnt = int(m_lane.group(1)) if m_lane else all_cnt
@@ -3753,6 +3757,11 @@ class MonitorWorker(threading.Thread):
             state = read_state(doc, self.cfg.get("goal_done_marker"), host_kind=host_kind)
             if not self._workspace_ok(state):
                 raise BeforeWriteDeferred("Bound project workspace not active")
+            if state.busy and not self.pending_send and not (state.approve or state.resume or state.retry):
+                self.idle_since = None
+                self.manual_send_pending = False
+                self.emit("status", dict(action="busy", busy=True, limit=None, reset=None))
+                return False
             if not self._ram_allows_action():
                 self._run_supervisor_maintenance(force_cleanup=True)
                 if not self._ram_allows_action():

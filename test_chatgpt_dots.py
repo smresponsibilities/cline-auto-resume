@@ -898,6 +898,67 @@ class TestChatGPTAndDots(unittest.TestCase):
             self.assertEqual(lane.cfg["message"], "M2")
             lane.worker.command.assert_called_once()
 
+    def test_mouse_busy_preserves_focus_cap_and_streaming_busy_skips_send_failed(self):
+        import queue as _q
+
+        w = mod.MonitorWorker.__new__(mod.MonitorWorker)
+        w.cfg = dict(mod.DEFAULT_CONFIG)
+        w.cfg.update({"host_mode": "chatgpt", "chatgpt_unlimited": True, "dry_run": False, "goal": ""})
+        w.hwnd = 2294004
+        w.claim = object()
+        w.cmds = _q.Queue()
+        w._stop_event = mock.MagicMock()
+        w._stop_event.is_set.return_value = False
+        w.state = w.MONITORING
+        w.run_deadline = None
+        w.guard = mock.MagicMock()
+        w.guard.user_busy.side_effect = [False, True]
+        logs = []
+        statuses = []
+        w.log = lambda msg, level="info": logs.append((level, msg))
+        w.emit = lambda kind, payload: statuses.append((kind, payload))
+        w._host_kind = lambda hwnd=None: "chatgpt"
+        w._focus_window = mock.Mock()
+        w._workspace_ok = lambda st: True
+        w._ram_allows_action = lambda: True
+        w._run_supervisor_maintenance = lambda **k: None
+        w._collect_supervisor_guidance = lambda tail="": ("", False)
+
+        # 1. Mouse move between user_busy() and click() raises UserBusyDeferred (does not burn focus_deferrals).
+        ui = mod.ClineUI(w)
+        ctrl = mock.MagicMock()
+        prompt = mod.Node("Ask anything", "EditControl", (700, 900, 1400, 960), control=ctrl)
+        with mock.patch.object(ui, "_value", return_value="Ask anything"), \
+             mock.patch.object(ui, "_focused_editor", return_value=None), \
+             mock.patch.object(ui, "click", side_effect=RuntimeError("Someone is using the mouse; action deferred")):
+            with self.assertRaises(mod.UserBusyDeferred):
+                ui.send(prompt, "Hello")
+
+        # 2. _send_message when state.busy is True (actively streaming) returns False cleanly without "Send failed".
+        w.guard.user_busy.side_effect = None
+        w.guard.user_busy.return_value = False
+        w.ui = mock.MagicMock()
+        w.ui.snapshot.return_value = mod.Node("Root", "WindowControl", (0, 0, 1200, 900))
+        w.ui.webview_root.return_value = mod.Node("ChatGPT", "DocumentControl", (0, 0, 1200, 900))
+        busy_state = mod.WebviewState(prompt=prompt, busy=True)
+        w.focus_retry_at = 0.0
+        w.focus_deferrals = 0
+        w.pending_send = False
+        w.manual_send_pending = False
+        w.idle_since = 123.0
+        w.goal_sent = False
+        w.goal_sends = 0
+        w.chat_sends = 0
+        w.retry_count = 0
+        w.network_retry_count = 0
+        with mock.patch.object(mod, "is_network_reachable", return_value=True), \
+             mock.patch.object(mod, "read_state", return_value=busy_state):
+            ok = w._send_message()
+        self.assertFalse(ok)
+        self.assertIsNone(w.idle_since)
+        self.assertFalse(any("Send failed" in m for _, m in logs))
+        self.assertTrue(any(p.get("action") == "busy" for k, p in statuses if k == "status"))
+
 
 if __name__ == "__main__":
     unittest.main()
