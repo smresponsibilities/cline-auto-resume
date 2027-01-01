@@ -148,6 +148,13 @@ class ResourceMonitor(threading.Thread):
             details = f"RAM used estimate: {percent:.0f}% | Total: {sample.total_ram_kib//1024} MiB"
             if groups:
                 details += "\nTop private committed memory (not physical RAM): " + groups
+            runaways = [
+                f"{name} {size // (1024*1024)} MiB"
+                for name, size in sample.top_private
+                if size >= 1536 * 1024 * 1024 and name.lower() in ("windowsterminal", "node", "python", "chrome")
+            ]
+            if runaways:
+                details += "\nHigh private commit (>=1536 MiB): " + ", ".join(runaways)
         self.emit("resource_details", details)
         if low and not self.last_warning:
             warn_msg = self.warning_text
