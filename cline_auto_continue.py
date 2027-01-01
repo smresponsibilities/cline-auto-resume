@@ -2794,7 +2794,7 @@ class MonitorWorker(threading.Thread):
             cleanup_script = os.path.join(ws, "scratch", "cu-cleanup.mjs")
             if os.path.isfile(cleanup_script):
                 try:
-                    subprocess.run(["node", cleanup_script, "--tabs", "--scratch", "--queue", "--ram", "--max-tabs", "8"], cwd=ws, timeout=22, creationflags=no_win, capture_output=True)
+                    subprocess.run(["node", cleanup_script, "--tabs", "--scratch", "--queue", "--semantic-titles", "--ram", "--max-tabs", "8"], cwd=ws, timeout=22, creationflags=no_win, capture_output=True)
                     sampled = _sample_free_ram_mib()
                     if sampled is not None:
                         self.free_ram_mib = sampled
@@ -2813,6 +2813,13 @@ class MonitorWorker(threading.Thread):
                     if m_cnt and int(m_cnt.group(1)) < 12 and (now - getattr(self, "_last_harvest_at", 0.0)) >= 1500.0:
                         self._last_harvest_at = now
                         tsx_cli = os.path.join(ws, "node_modules", "tsx", "dist", "cli.mjs")
+                        vc_script = os.path.join(ws, "scripts", "harvest-vc-portfolios.ts")
+                        if os.path.isfile(tsx_cli) and os.path.isfile(vc_script):
+                            try:
+                                subprocess.run(["node", tsx_cli, vc_script, "--add-boards", "--apply-db"], cwd=ws, timeout=130, creationflags=no_win, capture_output=True)
+                                self.log("Supervisor ran harvest-vc-portfolios (--add-boards --apply-db).")
+                            except Exception:
+                                pass
                         best_script = os.path.join(ws, "scripts", "harvest-best-jobs.ts")
                         if os.path.isfile(tsx_cli) and os.path.isfile(best_script):
                             try:
